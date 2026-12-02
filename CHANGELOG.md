@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.3
+
+### Fixed
+
+- The owner reserve applies only to the Claude provider; GLM and OpenCode Go sources (also run through Claude Code with Anthropic-style auth) were wrongly held by it.
+
 ## 0.4.2
 
 ### Added

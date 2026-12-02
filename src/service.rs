@@ -3,7 +3,7 @@ use crate::{
     advice,
     backoff::AccountBackoff,
     collector,
-    config::{ExecutionMode, HarnessId, LimitsSource, QuotaConfig, SourceConfig},
+    config::{ExecutionMode, LimitsSource, QuotaConfig, SourceConfig},
     credentials, delegated,
     forecast::{self, Forecast, Key, Sample, WindowExplanation},
     pace,
@@ -2092,8 +2092,9 @@ struct AccountView {
 /// Returns whether an account is a Claude subscription subject to the owner reserve.
 fn claude_subscription(config: &QuotaConfig, account: &AccountId) -> bool {
     config.sources.iter().any(|source| {
-        &source.account == account
-            && (source.harness.id == HarnessId::ClaudeCode || source.auth_family == "anthropic")
+        // GLM and OpenCode Go also run through Claude Code with an Anthropic-style
+        // API; only the Claude provider itself carries the owner reserve.
+        &source.account == account && source.provider.as_str() == "claude"
     })
 }
 
