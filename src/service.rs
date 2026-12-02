@@ -3,9 +3,11 @@ use crate::{
     advice,
     backoff::AccountBackoff,
     collector,
-    config::{ExecutionMode, LimitsSource, QuotaConfig, SourceConfig},
+    config::{ExecutionMode, HarnessId, LimitsSource, QuotaConfig, SourceConfig},
     credentials, delegated,
     forecast::{self, Forecast, Key, Sample, WindowExplanation},
+    pace,
+    pace_view::{self, BindingView, PaceAccountView, PaceWindowView},
     quota::{
         AccountId, CollectorScope, MAX_OUTPUT_MODELS, MAX_OUTPUT_WINDOWS,
         normalize_collector_output,
@@ -643,6 +645,7 @@ mod tests {
         let mut history = AccountQuotaHistory {
             reset_credits: Default::default(),
             credit_balance: None,
+            pace_anchors: BTreeMap::new(),
             revision: 1,
             windows: vec![StoredWindow {
                 id: 1,
@@ -721,6 +724,7 @@ mod tests {
         let mut history = AccountQuotaHistory {
             reset_credits: Default::default(),
             credit_balance: None,
+            pace_anchors: BTreeMap::new(),
             revision: 1,
             windows: vec![
                 window("limiting", 20.0, 600.0, Some(1000.0)),
@@ -823,6 +827,7 @@ mod tests {
         let history = AccountQuotaHistory {
             reset_credits: Default::default(),
             credit_balance: None,
+            pace_anchors: BTreeMap::new(),
             revision: 1,
             windows: vec![window(2, 40.0, 10000.0), window(1, 100.0, 6400.0)],
             latches: vec![],
@@ -926,6 +931,7 @@ mod tests {
         let history = AccountQuotaHistory {
             reset_credits: Default::default(),
             credit_balance: None,
+            pace_anchors: BTreeMap::new(),
             revision: 1,
             windows: vec![StoredWindow {
                 id: 1,
@@ -981,6 +987,7 @@ mod tests {
         let history = AccountQuotaHistory {
             reset_credits: Default::default(),
             credit_balance: None,
+            pace_anchors: BTreeMap::new(),
             revision: 1,
             windows: vec![
                 window(3, "early", 50.0, 10000.0, 11800.0),
@@ -1178,6 +1185,7 @@ binary = "/bin/true"
         let history = AccountQuotaHistory {
             reset_credits: Default::default(),
             credit_balance: None,
+            pace_anchors: BTreeMap::new(),
             revision: 0,
             windows: Vec::new(),
             latches: Vec::new(),
@@ -1465,6 +1473,273 @@ instance = "fixture-instance"
         assert_eq!(expired["providers"][0]["models"][0]["evidence"], "stale");
     }
 
+    /// 2026-12-02 12:00:00 UTC, the pace fixtures' evaluation clock.
+    const PACE_NOW: f64 = 1_796_212_800.0;
+
+    /// Opens an engine with a Claude subscription and an OpenCode-style monthly account.
+    fn pace_engine() -> (tempfile::TempDir, Arc<Engine>) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config_path = root.path().join("config.toml");
+        let claude = "[[sources]]\naccount = \"claude-acct\"\nprovider = \"claude\"\nauth_family = \"anthropic\"\ncredential = \"native:claude-code\"\nnative_directory = \"/synthetic\"\nmodels = [{ id = \"opus\" }, { id = \"sonnet\" }, { id = \"fable\" }]\n[sources.harness]\nid = \"claude-code\"\nbinary = \"/bin/true\"\n[sources.collector]\ncommand = \"/bin/true\"\nsource = \"fixture-source\"\n";
+        let opencode = "[[sources]]\naccount = \"oc-acct\"\nprovider = \"opencode-go\"\nauth_family = \"openai\"\ncredential = \"native:codex\"\nnative_directory = \"/synthetic\"\npriority_multiplier = 3.0\nmodels = [{ id = \"kimi\" }]\n[sources.harness]\nid = \"codex\"\nbinary = \"/bin/true\"\n[sources.collector]\ncommand = \"/bin/true\"\nsource = \"fixture-source\"\n";
+        std::fs::write(&config_path, [claude, opencode].concat()).unwrap();
+        let engine = Engine::open(&root.path().join("home"), &config_path).unwrap();
+        (root, engine)
+    }
+
+    /// Records collector windows `(pool, window, models, remaining, reset)` observed at `at`.
+    fn pace_record(
+        engine: &Engine,
+        account: &str,
+        windows: &[(&str, &str, &[&str], f64, f64)],
+        extra: Value,
+        at: f64,
+    ) {
+        let account: AccountId = account.parse().unwrap();
+        let models: BTreeSet<String> = windows
+            .iter()
+            .flat_map(|(_, _, models, _, _)| models.iter().map(|model| (*model).to_owned()))
+            .collect();
+        let scope = CollectorScope {
+            runtime: "fixture".into(),
+            source: "fixture-source".into(),
+            models,
+        };
+        let mut raw = json!({"version":1,"windows":windows.iter().map(|(pool, window, models, remaining, reset)| json!({
+            "pool":pool,"window":window,"models":models,"remaining_percent":remaining,
+            "observed_at":at,"valid_until":at + 900.0,"reset_at":reset})).collect::<Vec<_>>()});
+        if let (Some(raw), Some(extra)) = (raw.as_object_mut(), extra.as_object()) {
+            raw.extend(extra.clone());
+        }
+        let snapshot = normalize_collector_output(&account, &scope, &raw, at, 256, 256).unwrap();
+        engine
+            .store
+            .lock()
+            .unwrap()
+            .record_snapshot("fixture", &snapshot, 1000, at)
+            .unwrap();
+    }
+
+    /// Claude rows: shared 5h/7d plus a fable-scoped weekly cap.
+    fn claude_windows(
+        weekly: f64,
+    ) -> Vec<(
+        &'static str,
+        &'static str,
+        &'static [&'static str],
+        f64,
+        f64,
+    )> {
+        const ALL: &[&str] = &["opus", "sonnet", "fable"];
+        vec![
+            ("primary", "five_hour", ALL, 80.0, PACE_NOW + 3.0 * 3600.0),
+            (
+                "secondary",
+                "seven_day",
+                ALL,
+                weekly,
+                PACE_NOW + 9.0 * 3600.0,
+            ),
+            (
+                "model:fable",
+                "seven_day",
+                &["fable"],
+                50.0,
+                PACE_NOW + 9.0 * 3600.0,
+            ),
+        ]
+    }
+
+    /// Finds the binding view of `model` in a pace snapshot.
+    fn pace_binding_of<'a>(snapshot: &'a Value, model: &str) -> &'a Value {
+        snapshot["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|account| account["bindings"].as_array().unwrap())
+            .find(|binding| binding["model"] == model)
+            .unwrap()
+    }
+
+    /// Weekly burn, monthly conserve, scoped membership, the 10% reserve with ingest
+    /// hysteresis, reserve expiry and credit isolation, all through stored observations.
+    #[test]
+    fn pace_reads_bind_windows_and_apply_the_claude_reserve() {
+        let (_root, engine) = pace_engine();
+        const KIMI: &[&str] = &["kimi"];
+        let monthly = [
+            ("primary", "five_hour", KIMI, 100.0, PACE_NOW + 5.0 * 3600.0),
+            (
+                "primary",
+                "seven_day",
+                KIMI,
+                90.0,
+                PACE_NOW + 100.0 * 3600.0,
+            ),
+            ("primary", "monthly", KIMI, 3.0, PACE_NOW + 504.0 * 3600.0),
+        ];
+        pace_record(&engine, "oc-acct", &monthly, json!({}), PACE_NOW);
+        pace_record(
+            &engine,
+            "claude-acct",
+            &claude_windows(13.0),
+            json!({}),
+            PACE_NOW,
+        );
+        let snapshot = engine.pace_snapshot_at(&[], None, PACE_NOW).unwrap();
+        assert_eq!(snapshot["schema_version"], 1);
+        assert_eq!(snapshot["pace_policy_version"], 1);
+        assert_eq!(snapshot["priority_revision"], 0);
+        let opus = pace_binding_of(&snapshot, "opus");
+        assert_eq!(opus["pace_state"], "burn");
+        assert_eq!(opus["eligibility"], "eligible");
+        assert_eq!(opus["effective_score"], 2.35);
+        assert_eq!(opus["binding_window"]["lane"], "secondary");
+        assert_eq!(opus["reserve"]["status"], "clear");
+        // Scoped membership: the fable cap governs only fable.
+        assert_eq!(opus["governing_windows"].as_array().unwrap().len(), 2);
+        let fable = pace_binding_of(&snapshot, "fable");
+        assert_eq!(fable["binding_window"]["lane"], "model:fable");
+        assert_eq!(fable["governing_windows"].as_array().unwrap().len(), 3);
+        assert_eq!(fable["reserve"]["status"], "clear");
+        // A conserving monthly cap binds although 5h and 7d have room.
+        let kimi = pace_binding_of(&snapshot, "kimi");
+        assert_eq!(kimi["pace_state"], "conserve");
+        assert_eq!(kimi["binding_window"]["window"], "monthly");
+        assert_eq!(kimi["effective_score"], 0.511);
+        // Quota-only order ignores the legacy 3x source weight.
+        let capacity = engine.pace_capacity_at(None, PACE_NOW).unwrap();
+        let order: Vec<_> = capacity["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|provider| (provider["provider"].clone(), provider["score"].clone()))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                (json!("claude"), json!(3.839)),
+                (json!("opencode-go"), json!(0.511))
+            ]
+        );
+        assert_eq!(capacity["providers"][0]["models"][0]["model"], "fable");
+        let wire = capacity.to_string();
+        assert!(!wire.contains("claude-acct") && !wire.contains("oc-acct"));
+        assert!(!wire.contains("\"lane\""));
+        assert_eq!(snapshot["capacity"]["providers"], capacity["providers"]);
+        // The legacy reads keep their schema and omit pace fields.
+        let legacy = engine.snapshot_at(&[], None, PACE_NOW).unwrap();
+        assert_eq!(legacy["schema_version"], 2);
+        assert!(!legacy.to_string().contains("pace_state"));
+        let legacy_capacity = engine.capacity_at(None, PACE_NOW).unwrap();
+        assert_eq!(legacy_capacity["schema_version"], 1);
+        // The legacy read keeps the 3x weight: 3 * (1 + (2 * 0.03 - 1)).
+        let legacy_kimi = &legacy_capacity["providers"][1]["models"][0];
+        assert_eq!(legacy_kimi["model"], "kimi");
+        assert!((legacy_kimi["best_priority"].as_f64().unwrap() - 0.18).abs() < 1e-9);
+
+        // 9% one minute later: still burn through the stored hysteresis anchor, but
+        // the reserve blocks every Claude row while pace keeps the physical balance.
+        let later = PACE_NOW + 60.0;
+        pace_record(
+            &engine,
+            "claude-acct",
+            &claude_windows(9.0),
+            json!({}),
+            later,
+        );
+        let snapshot = engine.pace_snapshot_at(&[], None, later).unwrap();
+        for model in ["opus", "sonnet", "fable"] {
+            let binding = pace_binding_of(&snapshot, model);
+            assert_eq!(binding["eligibility"], "blocked", "{model}");
+            assert_eq!(binding["reason_code"], "owner_reserve", "{model}");
+            assert_eq!(binding["effective_score"], Value::Null, "{model}");
+        }
+        let opus = pace_binding_of(&snapshot, "opus");
+        assert_eq!(opus["pace_state"], "burn");
+        assert_eq!(opus["reserve"]["status"], "blocked");
+        let capacity = engine.pace_capacity_at(None, later).unwrap();
+        assert_eq!(capacity["providers"][0]["provider"], "opencode-go");
+        assert_eq!(capacity["providers"][1]["eligibility"], "blocked");
+        // Expired weekly evidence leaves the reserve unverified: no Claude recommendation.
+        let expired = later + 901.0;
+        let snapshot = engine.pace_snapshot_at(&[], None, expired).unwrap();
+        let opus = pace_binding_of(&snapshot, "opus");
+        assert_eq!(opus["pace_state"], "unknown");
+        assert_eq!(opus["eligibility"], "blocked");
+        assert_eq!(opus["reason_code"], "owner_reserve_unverified");
+        assert_eq!(opus["evidence"], "stale");
+        let kimi = pace_binding_of(&snapshot, "kimi");
+        assert_eq!(kimi["eligibility"], "unverified");
+        assert_eq!(kimi["reason_code"], "stale_observation");
+
+        // Reset credits change the legacy order but never the pace order.
+        let before = engine.pace_capacity_at(None, later).unwrap();
+        let legacy_before = engine.capacity_at(None, later).unwrap();
+        pace_record(
+            &engine,
+            "oc-acct",
+            &monthly,
+            json!({"reset_credits":{"known":true,"available_count":3,"credits":[]}}),
+            PACE_NOW,
+        );
+        let after = engine.pace_capacity_at(None, later).unwrap();
+        assert_eq!(before["providers"], after["providers"]);
+        assert_ne!(
+            legacy_before["providers"][0]["score"],
+            engine.capacity_at(None, later).unwrap()["providers"][0]["score"]
+        );
+    }
+
+    /// A latch blocks until its reset; afterwards only fresh evidence restores pace.
+    #[test]
+    fn pace_latch_reset_and_cycle_change() {
+        let (_root, engine) = pace_engine();
+        const KIMI: &[&str] = &["kimi"];
+        let reset = PACE_NOW + 3.0 * 3600.0;
+        pace_record(
+            &engine,
+            "oc-acct",
+            &[("primary", "five_hour", KIMI, 0.0, reset)],
+            json!({}),
+            PACE_NOW,
+        );
+        let at = PACE_NOW + 1800.0;
+        let snapshot = engine
+            .pace_snapshot_at(&["oc-acct".into()], None, at)
+            .unwrap();
+        let kimi = pace_binding_of(&snapshot, "kimi");
+        assert_eq!(kimi["pace_state"], "exhausted");
+        assert_eq!(kimi["reason_code"], "exhaustion_latched");
+        assert_eq!(kimi["eligibility"], "blocked");
+        assert_eq!(kimi["valid_until"], reset);
+        assert_eq!(snapshot["accounts"][0]["windows"][0]["latched"], true);
+        // After the reset without a new observation the result is unknown, not usable.
+        let after = engine
+            .pace_snapshot_at(&["oc-acct".into()], None, reset + 1.0)
+            .unwrap();
+        let kimi = pace_binding_of(&after, "kimi");
+        assert_eq!(kimi["pace_state"], "unknown");
+        assert_eq!(kimi["eligibility"], "unverified");
+        // A fresh observation of the new cycle ranks normally.
+        let next = reset + 60.0;
+        pace_record(
+            &engine,
+            "oc-acct",
+            &[("primary", "five_hour", KIMI, 100.0, next + 5.0 * 3600.0)],
+            json!({}),
+            next,
+        );
+        let fresh = engine.pace_capacity_at(None, next).unwrap();
+        let row = &fresh["providers"][0];
+        assert_eq!(row["provider"], "opencode-go");
+        assert_eq!(row["pace_state"], "steady");
+        assert_eq!(row["eligibility"], "eligible");
+        assert_eq!(row["models"][0]["binding_window"]["label"], "5h");
+        assert!(fresh["reevaluate_at"].as_f64().unwrap() <= next + pace::REFRESH_CAP_SECONDS);
+    }
+
     #[test]
     fn snapshot_v2_fixture() {
         let root = tempfile::tempdir().unwrap();
@@ -1653,6 +1928,10 @@ pub(crate) async fn serve(
                     "scope_options" => api_engine.scope_options(),
                     "snapshot" => api_engine.snapshot(&request.accounts, request.model.as_deref()),
                     "capacity" => api_engine.capacity(request.model.as_deref()),
+                    "pace_snapshot" => {
+                        api_engine.pace_snapshot(&request.accounts, request.model.as_deref())
+                    }
+                    "pace_capacity" => api_engine.pace_capacity(request.model.as_deref()),
                     "ingest" => request
                         .observation
                         .ok_or("invalid_observation")
@@ -1805,6 +2084,170 @@ struct AccountView {
     latches: Vec<LatchView>,
     advice: Vec<advice::CapacityAdvice>,
     advice_key: String,
+    /// Pace windows and binding decisions, published only by the pace reads.
+    #[serde(skip)]
+    pace: PaceAccountView,
+}
+
+/// Returns whether an account is a Claude subscription subject to the owner reserve.
+fn claude_subscription(config: &QuotaConfig, account: &AccountId) -> bool {
+    config.sources.iter().any(|source| {
+        &source.account == account
+            && (source.harness.id == HarnessId::ClaudeCode || source.auth_family == "anthropic")
+    })
+}
+
+/// Evaluates every physical window and active latch of one account at `at`.
+///
+/// A latch whose window has no stored row still yields an exhausted window.
+fn pace_windows(
+    windows: &[WindowView],
+    latches: &[LatchView],
+    anchors: &BTreeMap<(String, String, String), pace::Anchor>,
+    at: f64,
+) -> Vec<PaceWindowView> {
+    let scope = |lane: &str| {
+        if lane.starts_with("model:") {
+            "model"
+        } else {
+            "shared"
+        }
+    };
+    let mut result = Vec::with_capacity(windows.len());
+    for window in windows {
+        let latch = latches.iter().find(|latch| {
+            latch.active
+                && latch.lane == window.lane
+                && latch.source == window.source
+                && latch.window == window.window
+        });
+        let prior = anchors
+            .get(&(
+                window.lane.clone(),
+                window.source.clone(),
+                window.window.clone(),
+            ))
+            .and_then(|anchor| anchor.prior_for(window.observed_at, window.last_reset_at));
+        let known = window.forecast.known;
+        let pace = pace::evaluate(
+            &pace::WindowInput {
+                window: &window.window,
+                remaining_percent: window.last_remaining_percent,
+                reset_at: window.last_reset_at,
+                observed_at: window.observed_at,
+                valid_until: window.valid_until,
+                burn_percent_per_hour: window.forecast.burn_percent_per_hour.filter(|_| known),
+                burn_span_seconds: window.forecast.burn_span_seconds.filter(|_| known),
+                latch: latch.map(|latch| latch.reset_at),
+                prior,
+            },
+            at,
+        );
+        result.push(PaceWindowView {
+            lane: window.lane.clone(),
+            source: window.source.clone(),
+            window: window.window.clone(),
+            label: pace::label(&window.window).to_owned(),
+            scope: scope(&window.lane),
+            models: window.models.clone(),
+            observed_at: window.observed_at,
+            valid_until: window.valid_until,
+            reset_at: window.last_reset_at,
+            last_remaining_percent: window.last_remaining_percent,
+            latched: latch.is_some(),
+            pace,
+        });
+    }
+    for latch in latches.iter().filter(|latch| {
+        latch.active
+            && !windows.iter().any(|window| {
+                window.lane == latch.lane
+                    && window.source == latch.source
+                    && window.window == latch.window
+            })
+    }) {
+        let pace = pace::evaluate(
+            &pace::WindowInput {
+                window: &latch.window,
+                latch: Some(latch.reset_at),
+                ..Default::default()
+            },
+            at,
+        );
+        result.push(PaceWindowView {
+            lane: latch.lane.clone(),
+            source: latch.source.clone(),
+            window: latch.window.clone(),
+            label: pace::label(&latch.window).to_owned(),
+            scope: scope(&latch.lane),
+            models: latch.models.clone(),
+            observed_at: Some(latch.observed_at),
+            valid_until: None,
+            reset_at: latch.reset_at,
+            last_remaining_percent: Some(0.0),
+            latched: true,
+            pace,
+        });
+    }
+    result
+}
+
+/// Decides one binding from its governing pace windows and, for Claude, the owner reserve.
+fn pace_binding(
+    windows: &[PaceWindowView],
+    provider: &str,
+    model: &str,
+    native_model: &str,
+    claude: bool,
+    newest_observed_at: Option<f64>,
+) -> BindingView {
+    let index: Vec<usize> = windows
+        .iter()
+        .enumerate()
+        .filter(|(_, window)| governs(&window.models, &window.lane, native_model))
+        .map(|(index, _)| index)
+        .collect();
+    let governing: Vec<pace::Governing<'_>> = index
+        .iter()
+        .map(|index| &windows[*index])
+        .map(|window| pace::Governing {
+            key: (&window.lane, &window.source, &window.window),
+            reset_at: window.reset_at,
+            pace: &window.pace,
+        })
+        .collect();
+    // The shared weekly counter (Claude `weekly_all`) carries the subscription reserve.
+    let reserve = claude.then(|| {
+        let weekly: Vec<&pace::WindowPace> = index
+            .iter()
+            .map(|index| &windows[*index])
+            .filter(|window| window.window == "seven_day" && window.scope == "shared")
+            .map(|window| &window.pace)
+            .collect();
+        pace::owner_reserve(&weekly)
+    });
+    let (decision, binding) = pace::decide(&governing, reserve);
+    let binding_index = binding.map(|binding| index[binding]);
+    let evidence = match (decision.pace_state, newest_observed_at) {
+        (pace::PaceState::Unknown, Some(_)) => "stale",
+        (pace::PaceState::Unknown, None) => "missing",
+        _ => "fresh",
+    };
+    BindingView {
+        provider: provider.to_owned(),
+        model: model.to_owned(),
+        native_model: native_model.to_owned(),
+        governing_windows: index
+            .iter()
+            .map(|index| windows[*index].reference())
+            .collect(),
+        binding_window: binding_index.map(|index| windows[index].reference()),
+        decision,
+        evidence,
+        newest_observed_at,
+        governing_index: index,
+        binding_index,
+    }
 }
 
 /// Returns whether a stored window governs a native model, including the legacy fallback.
@@ -2020,6 +2463,9 @@ fn account_view(
     {
         return Err("response_too_large");
     }
+    let claude = claude_subscription(config, account);
+    let pace_windows = pace_windows(&windows, &latches, &history.pace_anchors, at);
+    let mut pace_bindings = Vec::with_capacity(bindings.len());
     let mut models = Vec::with_capacity(bindings.len());
     for (provider, model, native_model) in bindings {
         let governing: Vec<&WindowView> = windows
@@ -2144,6 +2590,14 @@ fn account_view(
             "missing"
         };
         let exhausted_until = if state == "exhausted" { reset_at } else { None };
+        pace_bindings.push(pace_binding(
+            &pace_windows,
+            &provider,
+            &model,
+            &native_model,
+            claude,
+            newest_observed_at,
+        ));
         models.push(ModelView {
             provider,
             model,
@@ -2177,6 +2631,11 @@ fn account_view(
         latches,
         advice,
         advice_key,
+        pace: PaceAccountView {
+            account: account.as_str().to_owned(),
+            windows: pace_windows,
+            bindings: pace_bindings,
+        },
     })
 }
 
@@ -2225,6 +2684,60 @@ impl Engine {
         serde_json::to_value(view).map_err(|_| "internal_error")
     }
 
+    /// Reads the versioned pace snapshot: per-account windows and bindings plus the capacity projection.
+    pub(crate) fn pace_snapshot(
+        &self,
+        accounts: &[String],
+        model_filter: Option<&str>,
+    ) -> Result<Value, &'static str> {
+        self.pace_snapshot_at(accounts, model_filter, now())
+    }
+
+    /// Builds the pace snapshot at one explicit evaluation clock.
+    fn pace_snapshot_at(
+        &self,
+        accounts: &[String],
+        model_filter: Option<&str>,
+        at: f64,
+    ) -> Result<Value, &'static str> {
+        let settings = self.settings.lock().map_err(|_| "internal_error")?;
+        let collected = self.collect_locked(&settings, accounts, model_filter, at)?;
+        let paces: Vec<&PaceAccountView> = collected.views.iter().map(|view| &view.pace).collect();
+        let capacity = pace_view::rank(
+            &settings.config,
+            &paces,
+            collected.meta(self, &settings, at),
+        );
+        Ok(
+            json!({"schema_version":pace::SCHEMA_VERSION,"pace_policy_version":pace::POLICY_VERSION,
+            "source_epoch":self.source_epoch,"revision":collected.revision,
+            "config_revision":settings.revision,"priority_revision":capacity.priority_revision,
+            "evaluated_at":at,"reevaluate_at":capacity.reevaluate_at,
+            "coverage":{"state":collected.coverage,"unobserved":collected.unobserved,
+                "last_collection":collected.last_round},
+            "accounts":paces,
+            "capacity":{"coverage":capacity.coverage,"providers":capacity.providers}}),
+        )
+    }
+
+    /// Reads the account-free pace capacity order of every configured account.
+    pub(crate) fn pace_capacity(&self, model_filter: Option<&str>) -> Result<Value, &'static str> {
+        self.pace_capacity_at(model_filter, now())
+    }
+
+    /// Builds the pace capacity order at one explicit evaluation clock.
+    fn pace_capacity_at(&self, model_filter: Option<&str>, at: f64) -> Result<Value, &'static str> {
+        let settings = self.settings.lock().map_err(|_| "internal_error")?;
+        let collected = self.collect_locked(&settings, &[], model_filter, at)?;
+        let paces: Vec<&PaceAccountView> = collected.views.iter().map(|view| &view.pace).collect();
+        let capacity = pace_view::rank(
+            &settings.config,
+            &paces,
+            collected.meta(self, &settings, at),
+        );
+        serde_json::to_value(capacity).map_err(|_| "internal_error")
+    }
+
     /// Builds a snapshot under already locked settings so derived views share one configuration.
     fn snapshot_locked(
         &self,
@@ -2233,6 +2746,23 @@ impl Engine {
         model_filter: Option<&str>,
         at: f64,
     ) -> Result<Value, &'static str> {
+        let collected = self.collect_locked(settings, accounts, model_filter, at)?;
+        Ok(
+            json!({"schema_version":2,"source_epoch":self.source_epoch,"revision":collected.revision,
+            "config_revision":settings.revision,"evaluated_at":at,"accounts":collected.views,
+            "coverage":{"state":collected.coverage,"unobserved":collected.unobserved,
+                "last_collection":collected.last_round}}),
+        )
+    }
+
+    /// Reads every requested account once under locked settings, with collection coverage.
+    fn collect_locked(
+        &self,
+        settings: &Settings,
+        accounts: &[String],
+        model_filter: Option<&str>,
+        at: f64,
+    ) -> Result<Collected, &'static str> {
         if accounts.len() > 256 {
             return Err("invalid_scope");
         }
@@ -2329,10 +2859,34 @@ impl Engine {
             }
             Some(_) => "partial",
         };
-        Ok(
-            json!({"schema_version":2,"source_epoch":self.source_epoch,"revision":revision,
-            "config_revision":settings.revision,"evaluated_at":at,"accounts":views,
-            "coverage":{"state":coverage,"unobserved":unobserved,"last_collection":last_round}}),
-        )
+        Ok(Collected {
+            views,
+            revision,
+            coverage,
+            unobserved,
+            last_round,
+        })
+    }
+}
+
+/// Account views and coverage read at one clock under one configuration.
+struct Collected {
+    views: Vec<AccountView>,
+    revision: Option<i64>,
+    coverage: &'static str,
+    unobserved: Vec<Value>,
+    last_round: Option<RoundReport>,
+}
+
+impl Collected {
+    /// Producer facts of a pace result built from these views.
+    fn meta(&self, engine: &Engine, settings: &Settings, at: f64) -> pace_view::Meta {
+        pace_view::Meta {
+            source_epoch: engine.source_epoch.clone(),
+            revision: self.revision,
+            config_revision: settings.revision.clone(),
+            evaluated_at: at,
+            coverage: self.coverage.to_owned(),
+        }
     }
 }

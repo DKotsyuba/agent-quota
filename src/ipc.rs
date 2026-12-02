@@ -221,7 +221,7 @@ fn validate_request(request: &Request) -> Result<(), &'static str> {
         {
             Ok(())
         }
-        "snapshot"
+        "snapshot" | "pace_snapshot"
             if request.accounts.len() <= 256
                 && request.observation.is_none()
                 && request.model.as_ref().is_none_or(|model| {
@@ -230,7 +230,7 @@ fn validate_request(request: &Request) -> Result<(), &'static str> {
         {
             Ok(())
         }
-        "capacity"
+        "capacity" | "pace_capacity"
             if request.accounts.is_empty()
                 && request.observation.is_none()
                 && request.model.as_ref().is_none_or(|model| {
@@ -246,7 +246,8 @@ fn validate_request(request: &Request) -> Result<(), &'static str> {
         {
             Ok(())
         }
-        "status" | "scope_options" | "snapshot" | "capacity" | "ingest" => Err("invalid_request"),
+        "status" | "scope_options" | "snapshot" | "capacity" | "pace_snapshot"
+        | "pace_capacity" | "ingest" => Err("invalid_request"),
         _ => Err("unsupported_method"),
     }
 }
@@ -849,6 +850,8 @@ mod tests {
             ("snapshot", vec!["acct-a".into()]),
             ("snapshot", vec![]),
             ("capacity", vec![]),
+            ("pace_snapshot", vec!["acct-a".into()]),
+            ("pace_capacity", vec![]),
         ] {
             let reply = request(
                 &path,
@@ -1038,6 +1041,18 @@ mod tests {
             ),
             (
                 b"{\"version\":1,\"method\":\"capacity\",\"observation\":{}}\n",
+                "invalid_request",
+            ),
+            (
+                b"{\"version\":1,\"method\":\"pace_capacity\",\"accounts\":[\"a\"]}\n",
+                "invalid_request",
+            ),
+            (
+                b"{\"version\":1,\"method\":\"pace_snapshot\",\"model\":\"\"}\n",
+                "invalid_request",
+            ),
+            (
+                b"{\"version\":1,\"method\":\"pace_snapshot\",\"observation\":{}}\n",
                 "invalid_request",
             ),
         ] {

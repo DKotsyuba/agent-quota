@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### Added
+
+- Opt-in `pace_snapshot` and `pace_capacity` reads (schema 1, pace policy 1) and
+  `limits --pace` / `capacity --pace`. Each physical window publishes its time
+  share, even-use balance, pace ratio, surplus, signed projected leftover and a
+  `burn`, `steady`, `conserve`, `exhausted` or `unknown` state with a stable
+  reason. Bindings aggregate all governing windows, Claude subscriptions apply
+  the 10% weekly owner reserve, and the account-free order ranks by a rounded
+  quota-only effective score.
+- Store per-window pace hysteresis anchors at ingest in an additive table; reads
+  never write them.
+
+### Changed
+
+- The `UserPromptSubmit` hook now reads `pace_capacity` and prints the provider
+  order by pace with state, binding window, UTC reset, approximate time left and
+  Claude reserve headroom. An older service yields a labeled legacy block; an
+  unusable pace result yields a bounded notice. Credit badges are no longer
+  shown in the hook because credits do not affect the pace order.
+
 ## 0.4.1
 
 ### Changed

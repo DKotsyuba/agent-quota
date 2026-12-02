@@ -298,9 +298,38 @@ source = "fixture-source"
     let context = envelope["hookSpecificOutput"]["additionalContext"]
         .as_str()
         .unwrap();
-    assert!(context.starts_with("Quota update · provider capacity order"));
-    assert!(context.contains("\ncodex: 5h "));
-    assert!(context.ends_with("model-a available +reset credit +credits 123.45"));
+    // The fixture's reset lies far beyond a 5h period, so pace is unknown, not inferred.
+    assert!(
+        context.starts_with("Quota update · provider capacity order by pace"),
+        "{context}"
+    );
+    assert!(
+        context.contains("\ncodex · unknown 5h (reset_outside_period)"),
+        "{context}"
+    );
+    for (command, method_key) in [("capacity", "providers"), ("limits", "accounts")] {
+        let output = Command::new(binary())
+            .args([command, "--pace", "--socket"])
+            .arg(&socket)
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success());
+        let pace: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(pace["schema_version"], 1);
+        assert_eq!(pace["pace_policy_version"], 1);
+        assert_eq!(pace["priority_revision"], 0);
+        assert!(pace[method_key].is_array(), "{pace}");
+    }
+    let pace = request(&socket, "pace_snapshot").await;
+    let binding = &pace["result"]["accounts"][0]["bindings"][0];
+    assert_eq!(binding["pace_state"], "unknown");
+    assert_eq!(binding["eligibility"], "unverified");
+    assert_eq!(binding["reason_code"], "reset_outside_period");
+    assert_eq!(
+        pace["result"]["capacity"]["providers"][0]["models"][0]["reason_code"],
+        "reset_outside_period"
+    );
     write_script(&script, "#!/bin/sh\ncat >/dev/null\nexit 7\n");
     let failed = wait_for(&socket, "status", |value| {
         value["result"]["last_collection"]["sources"][0]["status"] == "failed"
@@ -656,25 +685,43 @@ async fn hook_context_reinjects_only_for_changed_session_context() {
     let socket = root.path().join("q.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let make_capacity = |status: &str, remaining: f64| {
-        json!({"version":1,"result":{"schema_version":1,"evaluated_at":1000.0,
-        "coverage":{"state":"complete"},"providers":[{"provider":"codex","models":[{
-            "model":"gpt","status":status,"windows":[{
-                "source":"synthetic","window":"five_hour","known":true,
-                "remaining_percent":remaining,"reset_at":2000.0
-            }]
+    let make_capacity = |state: &str, remaining: f64| {
+        let window = json!({"window":"five_hour","label":"5h","scope":"shared",
+            "pace_state":state,"reason_code":"on_pace","remaining_percent":remaining,
+            "last_remaining_percent":remaining,"reset_at":2000.0,"observed_at":990.0,
+            "valid_until":1900.0,"period_seconds":18000.0,"period_basis":"standard",
+            "time_share":0.1,"even_remaining_percent":10.0,"pace_ratio":remaining / 10.0,
+            "surplus_pp":remaining - 10.0,"burn_percent_per_hour":null,"projected_left_pp":null,
+            "projection_status":"insufficient_history","decision_basis":"balance_only",
+            "runout_at":null,"base_score":1.0});
+        json!({"version":1,"result":{"schema_version":1,"pace_policy_version":1,
+        "source_epoch":"e","revision":1,"config_revision":"c","priority_revision":0,
+        "evaluated_at":1000.0,"reevaluate_at":1300.0,
+        "coverage":{"state":"complete","incomplete":false},"providers":[{"provider":"codex",
+            "score":1.0,"pace_state":state,"eligibility":"eligible","models":[{
+            "model":"gpt","native_model":"gpt","pace_state":state,"eligibility":"eligible",
+            "reason_code":"on_pace","base_score":1.0,"effective_multiplier":1.0,
+            "effective_score":1.0,"binding_window":window,"valid_until":1300.0,
+            "reserve":null,"priority_expires_at":null,"evidence":"fresh",
+            "newest_observed_at":990.0,"windows":[window]
         }]}]}})
     };
+    let legacy = json!({"version":1,"result":{"schema_version":1,"evaluated_at":1000.0,
+        "coverage":{"state":"complete"},"providers":[{"provider":"codex","models":[{
+            "model":"gpt","status":"available"}]}]}});
+    let unsupported = json!({"version":1,"error":"unsupported_method"});
     let server = tokio::spawn(async move {
-        for result in [
-            make_capacity("available", 63.0),
-            make_capacity("available", 69.0),
-            make_capacity("available", 70.0),
-            make_capacity("limited", 70.0),
-            make_capacity("limited", 70.0),
-            make_capacity("limited", 70.0),
-            make_capacity("limited", 70.0),
-            make_capacity("limited", 70.0),
+        for (method, result) in [
+            ("pace_capacity", make_capacity("steady", 63.0)),
+            ("pace_capacity", make_capacity("steady", 69.0)),
+            ("pace_capacity", make_capacity("steady", 70.0)),
+            ("pace_capacity", make_capacity("burn", 70.0)),
+            ("pace_capacity", make_capacity("burn", 70.0)),
+            ("pace_capacity", make_capacity("burn", 70.0)),
+            ("pace_capacity", make_capacity("burn", 70.0)),
+            ("pace_capacity", make_capacity("burn", 70.0)),
+            ("pace_capacity", unsupported),
+            ("capacity", legacy),
         ] {
             let (stream, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(stream);
@@ -682,7 +729,7 @@ async fn hook_context_reinjects_only_for_changed_session_context() {
             stream.read_line(&mut line).await.unwrap();
             assert_eq!(
                 serde_json::from_str::<Value>(&line).unwrap()["method"],
-                "capacity"
+                method
             );
             stream
                 .write_all(format!("{result}\n").as_bytes())
@@ -713,18 +760,18 @@ async fn hook_context_reinjects_only_for_changed_session_context() {
     assert!(
         run("codex", socket.clone(), prompt)
             .await
-            .contains("5h 63%")
+            .contains("steady 5h 63%")
     );
     assert!(run("codex", socket.clone(), prompt).await.is_empty());
     assert!(
         run("codex", socket.clone(), prompt)
             .await
-            .contains("5h 70%")
+            .contains("steady 5h 70%")
     );
     assert!(
         run("codex", socket.clone(), prompt)
             .await
-            .contains("gpt limited")
+            .contains("1.000 burn 5h 70%")
     );
     let absent = root.path().join("absent.sock");
     assert!(run("claude", absent.clone(), prompt).await.is_empty());
@@ -740,7 +787,7 @@ async fn hook_context_reinjects_only_for_changed_session_context() {
     assert!(
         run("codex", socket.clone(), prompt)
             .await
-            .contains("gpt limited")
+            .contains("1.000 burn 5h 70%")
     );
     let compact =
         br#"{"session_id":"example","hook_event_name":"SessionStart","source":"compact"}"#;
@@ -756,7 +803,7 @@ async fn hook_context_reinjects_only_for_changed_session_context() {
     assert!(
         run("codex", socket.clone(), prompt)
             .await
-            .contains("gpt limited")
+            .contains("1.000 burn 5h 70%")
     );
     assert!(
         run("claude", socket.clone(), prompt)
@@ -764,10 +811,17 @@ async fn hook_context_reinjects_only_for_changed_session_context() {
             .contains("Quota update")
     );
     assert!(
-        run("codex", socket, b"invalid json")
+        run("codex", socket.clone(), b"invalid json")
             .await
             .contains("Quota update")
     );
+    // An older service without the pace read yields the labeled legacy order.
+    let fallback = run("codex", socket, prompt).await;
+    assert!(
+        fallback.contains("Quota pace unavailable (service lacks pace_capacity)"),
+        "{fallback}"
+    );
+    assert!(fallback.contains("codex: gpt available"), "{fallback}");
     tokio::time::timeout(Duration::from_secs(1), server)
         .await
         .unwrap()

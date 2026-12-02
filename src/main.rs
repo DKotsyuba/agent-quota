@@ -11,6 +11,8 @@ mod display;
 mod forecast;
 mod hook;
 mod ipc;
+mod pace;
+mod pace_view;
 mod process;
 mod quota;
 mod redeem;
@@ -77,6 +79,9 @@ enum Commands {
         /// Restrict the response to one configured or native model name.
         #[arg(long)]
         model: Option<String>,
+        /// Read the versioned pace snapshot (`pace_snapshot`) instead of schema 2.
+        #[arg(long)]
+        pace: bool,
     },
     /// Read the account-free provider/model capacity order from the running service as JSON.
     Capacity {
@@ -87,6 +92,9 @@ enum Commands {
         /// Restrict the order to one configured or native model name.
         #[arg(long)]
         model: Option<String>,
+        /// Read the versioned quota-pace order (`pace_capacity`) instead of schema 1.
+        #[arg(long)]
+        pace: bool,
     },
     /// Host hook surface: context injection for `UserPromptSubmit`.
     Hook {
@@ -212,10 +220,11 @@ enum Commands {
 /// Host hook subcommands.
 #[derive(Subcommand)]
 enum HookCommand {
-    /// Print the provider capacity order for a `UserPromptSubmit` hook.
+    /// Print the provider capacity order by quota pace for a `UserPromptSubmit` hook.
     ///
-    /// Reads quota once and emits a context update only when it changes for
-    /// the calling session. SessionStart can invalidate the last update.
+    /// Reads `pace_capacity` once (falling back to a labeled legacy order for an
+    /// older service) and emits a context update only when it changes for the
+    /// calling session. SessionStart can invalidate the last update.
     Context {
         /// Host harness; both consume the same `additionalContext` envelope.
         #[arg(long, default_value = "claude")]
@@ -614,7 +623,13 @@ async fn read_service(
         {
             eprintln!(
                 "quota: {}",
-                tools::narrowing_message(&path, uid, method == "snapshot", true).await
+                tools::narrowing_message(
+                    &path,
+                    uid,
+                    matches!(method, "snapshot" | "pace_snapshot"),
+                    true,
+                )
+                .await
             );
             ExitCode::FAILURE
         }
@@ -625,7 +640,10 @@ async fn read_service(
     }
 }
 
-/// Handles host lifecycle input and performs at most one deadline-bounded capacity read.
+/// Handles host lifecycle input and performs deadline-bounded pace capacity reads.
+///
+/// A service without `pace_capacity` gets one more read of the legacy order,
+/// labeled as such. An unusable pace result yields a bounded unavailable notice.
 async fn hook_context(
     host: Host,
     socket: Option<PathBuf>,
@@ -671,24 +689,39 @@ async fn hook_context(
         unavailable();
         return;
     };
-    let request = ipc::Request {
+    let request = |method: &str| ipc::Request {
         version: 1,
-        method: "capacity".into(),
-        accounts: Vec::new(),
-        model: None,
-        observation: None,
+        method: method.into(),
         ..Default::default()
     };
     let uid = server_uid.unwrap_or_else(ipc::owner_uid);
-    let result = match tokio::time::timeout_at(deadline, ipc::request(&path, &request, uid)).await {
-        Ok(Ok(ipc::Reply::Result { result, .. })) => result,
+    let read = |method| {
+        let request = request(method);
+        let path = path.clone();
+        async move { tokio::time::timeout_at(deadline, ipc::request(&path, &request, uid)).await }
+    };
+    let block = match read("pace_capacity").await {
+        Ok(Ok(ipc::Reply::Result { result, .. })) => {
+            match pace_view::hook_block(result, max_chars) {
+                Ok(block) => block,
+                Err(reason) => pace_view::notice_block(reason, max_chars),
+            }
+        }
+        Ok(Ok(ipc::Reply::Error { error, .. })) if error == "unsupported_method" => {
+            match read("capacity").await {
+                Ok(Ok(ipc::Reply::Result { result, .. })) => {
+                    pace_view::legacy_block(result, max_chars)
+                }
+                _ => return,
+            }
+        }
         Ok(Ok(ipc::Reply::Error { error, .. }) | Err(error)) if error != "unavailable" => return,
         _ => {
             unavailable();
             return;
         }
     };
-    if let Some(block) = capacity::hook_block(result, max_chars)
+    if let Some(block) = block
         && tokio::time::Instant::now() < deadline
     {
         if let Some((key, base)) = scoped {
@@ -1082,12 +1115,20 @@ async fn main() -> ExitCode {
             server_uid,
             accounts,
             model,
-        } => read_service(socket, server_uid, "snapshot", accounts, model).await,
+            pace,
+        } => {
+            let method = if pace { "pace_snapshot" } else { "snapshot" };
+            read_service(socket, server_uid, method, accounts, model).await
+        }
         Commands::Capacity {
             socket,
             server_uid,
             model,
-        } => read_service(socket, server_uid, "capacity", Vec::new(), model).await,
+            pace,
+        } => {
+            let method = if pace { "pace_capacity" } else { "capacity" };
+            read_service(socket, server_uid, method, Vec::new(), model).await
+        }
         Commands::Hook {
             command:
                 HookCommand::Context {
