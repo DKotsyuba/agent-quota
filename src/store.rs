@@ -4,6 +4,8 @@
 //! transaction. History is bounded globally, while the newest sample needed
 //! to interpret every durable latch survives retention.
 
+use crate::forecast::{Key, Sample};
+use crate::pace::{self, Anchor, PaceState};
 use crate::quota::{
     AccountId, CreditBalance, NormalizedQuotaSnapshot, PhysicalQuotaKey, QuotaError,
     QuotaModelObservation, QuotaWindow, ResetCreditSnapshot, ResetCredits,
@@ -150,6 +152,8 @@ pub struct AccountQuotaHistory {
     pub reset_credits: ResetCreditSnapshot,
     /// Last available paid credit balance metadata.
     pub credit_balance: Option<CreditBalance>,
+    /// Pace hysteresis anchors keyed by exact `(lane, source, window)`.
+    pub pace_anchors: BTreeMap<(String, String, String), Anchor>,
 }
 
 /// An owned SQLite connection to this application's versioned quota database.
@@ -315,7 +319,11 @@ impl QuotaStore {
              observed_at REAL NOT NULL, inventory_json TEXT NOT NULL);\
              CREATE TABLE IF NOT EXISTS quota_credit_balance (\
              account_id TEXT PRIMARY KEY NOT NULL REFERENCES provider_accounts(account_id),\
-             observed_at REAL NOT NULL, balance_json TEXT NOT NULL);",
+             observed_at REAL NOT NULL, balance_json TEXT NOT NULL);\
+             CREATE TABLE IF NOT EXISTS quota_pace_anchor (\
+             account_id TEXT NOT NULL REFERENCES provider_accounts(account_id), quota_key TEXT NOT NULL,\
+             source TEXT NOT NULL, window_id TEXT NOT NULL, observed_at REAL NOT NULL, reset_at REAL,\
+             state TEXT NOT NULL, PRIMARY KEY(account_id,quota_key,source,window_id));",
         )?;
         Self::redeem_schema(&tx)?;
         tx.commit()?;
@@ -458,6 +466,42 @@ impl QuotaStore {
             .transpose()
             .map_err(|_| invalid("invalid stored paid credit balance"))?
             .flatten();
+        let pace_anchors = {
+            let mut stmt = tx.prepare(
+                "SELECT quota_key,source,window_id,observed_at,reset_at,state FROM quota_pace_anchor \
+                 WHERE account_id=? LIMIT ?",
+            )?;
+            let rows = stmt.query_map(params![account.as_str(), MAX_ACCOUNT_HISTORY], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, f64>(3)?,
+                    row.get::<_, Option<f64>>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            })?;
+            let mut anchors = BTreeMap::new();
+            for row in rows {
+                let (quota_key, source, window, observed_at, reset_at, state) = row?;
+                let lane = quota_key
+                    .strip_prefix(account.as_str())
+                    .and_then(|rest| rest.strip_prefix("::"))
+                    .unwrap_or_default();
+                // An unrecognized stored state is no anchor: entry thresholds apply.
+                if let (false, Some(state)) = (lane.is_empty(), PaceState::parse(&state)) {
+                    anchors.insert(
+                        (lane.to_owned(), source, window),
+                        Anchor {
+                            observed_at,
+                            reset_at,
+                            state,
+                        },
+                    );
+                }
+            }
+            anchors
+        };
         tx.commit()?;
         Ok(AccountQuotaHistory {
             revision,
@@ -465,6 +509,7 @@ impl QuotaStore {
             latches,
             reset_credits,
             credit_balance,
+            pace_anchors,
         })
     }
 }
@@ -711,6 +756,74 @@ fn retain_exhausted(
     }
     Ok(())
 }
+/// Computes the pace hysteresis anchor for an accepted window before its row is inserted.
+///
+/// Reads the exact window's stored history (newest first, bounded like an
+/// account read) and its current anchor, then applies [`pace::ingest_anchor`].
+/// `None` keeps the stored anchor, for example for an out-of-order sample.
+fn next_pace_anchor(
+    tx: &rusqlite::Connection,
+    account: &AccountId,
+    quota_key: &str,
+    lane: &str,
+    window: &QuotaWindow,
+) -> Result<Option<Anchor>> {
+    let key = Key {
+        runtime: account.as_str().to_owned(),
+        lane: lane.to_owned(),
+        window: window.name.clone(),
+        target: None,
+        source: window.source.clone(),
+    };
+    let mut stmt = tx.prepare(
+        "SELECT remaining_percent,reset_at,observed_at,valid_until FROM capacity_samples \
+         WHERE quota_key=?1 AND source=?2 AND window=?3 ORDER BY observed_at DESC,id DESC LIMIT ?4",
+    )?;
+    let old = stmt
+        .query_map(
+            params![quota_key, window.source, window.name, MAX_ACCOUNT_HISTORY],
+            |row| {
+                Ok(Sample {
+                    key: key.clone(),
+                    remaining_percent: row.get(0)?,
+                    reset_at: row.get(1)?,
+                    observed_at: row.get(2)?,
+                    valid_until: row.get(3)?,
+                })
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let anchor = tx
+        .query_row(
+            "SELECT observed_at,reset_at,state FROM quota_pace_anchor \
+             WHERE account_id=?1 AND quota_key=?2 AND source=?3 AND window_id=?4",
+            params![account.as_str(), quota_key, window.source, window.name],
+            |row| {
+                Ok((
+                    row.get::<_, f64>(0)?,
+                    row.get::<_, Option<f64>>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?
+        .and_then(|(observed_at, reset_at, state)| {
+            PaceState::parse(&state).map(|state| Anchor {
+                observed_at,
+                reset_at,
+                state,
+            })
+        });
+    let new = Sample {
+        key: key.clone(),
+        remaining_percent: window.remaining_percent,
+        reset_at: window.reset_at,
+        observed_at: Some(window.observed_at),
+        valid_until: Some(window.valid_until),
+    };
+    Ok(pace::ingest_anchor(&key, &old, anchor, &new))
+}
+
 /// Body of [`QuotaStore::record_snapshot`] on one connection.
 fn record_quota_snapshot_on(
     conn: &mut rusqlite::Connection,
@@ -848,6 +961,7 @@ fn record_quota_snapshot_on(
         }
         window.validate()?;
         let quota_key = format!("{}::{}", account.as_str(), lane);
+        let anchor = next_pace_anchor(&tx, &account, &quota_key, lane, window)?;
         let models = pool_models
             .get(identity)
             .map(|set| serde_json::json!({ "models": set.iter().collect::<Vec<_>>() }));
@@ -871,6 +985,23 @@ fn record_quota_snapshot_on(
             ],
         )?;
         mutations += 1;
+        if let Some(anchor) = anchor {
+            tx.execute(
+                "INSERT INTO quota_pace_anchor(account_id,quota_key,source,window_id,observed_at,reset_at,state) \
+                 VALUES(?,?,?,?,?,?,?) ON CONFLICT(account_id,quota_key,source,window_id) DO UPDATE SET \
+                 observed_at=excluded.observed_at,reset_at=excluded.reset_at,state=excluded.state \
+                 WHERE excluded.observed_at >= quota_pace_anchor.observed_at",
+                params![
+                    account.as_str(),
+                    quota_key,
+                    window.source,
+                    window.name,
+                    anchor.observed_at,
+                    anchor.reset_at,
+                    anchor.state.as_str(),
+                ],
+            )?;
+        }
     }
 
     // Release old latches before inserting this round's exhausted facts: a
@@ -925,6 +1056,13 @@ fn record_quota_snapshot_on(
                ORDER BY s.observed_at DESC,s.id DESC LIMIT 1) AS id \
                FROM quota_exhaustion q) WHERE id IS NOT NULL)",
             [retention as i64],
+        )?;
+        // An anchor without any remaining sample of its window has nothing to anchor.
+        tx.execute(
+            "DELETE FROM quota_pace_anchor WHERE NOT EXISTS (SELECT 1 FROM capacity_samples s \
+             WHERE s.quota_key=quota_pace_anchor.quota_key AND s.source=quota_pace_anchor.source \
+             AND s.window=quota_pace_anchor.window_id)",
+            [],
         )?;
         advance_revision(&tx)?
     } else {

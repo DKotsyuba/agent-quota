@@ -32,9 +32,23 @@ machine-readable response.
 ### UserPromptSubmit hook
 
 `agent-quota hook context [--host claude|codex] [--socket PATH] [--server-uid UID] [--max-chars N]`
-prints a compact **Quota update** with one line per ranked provider, its windows
-and next reset, and model statuses. The `UserPromptSubmit` context envelope
-defaults to 1899 characters and caps at 2500.
+reads the [pace capacity order](docs/api.md#pace-reads) and prints a compact
+**Quota update** with one line per provider, highest quota-pace score first.
+Each line shows the effective score, pace state, binding window and balance,
+its UTC reset and approximate time left, and for Claude the 10% owner reserve
+headroom. Models are named only where their decision differs:
+
+```text
+Quota update · provider capacity order by pace (highest first, resets UTC, choose within tier).
+claude · 2.350 burn 7d 13% · reset 21:00 (~9h) · owner reserve 10% (3 pp headroom)
+glm · 2.136 burn 7d 74% · reset 04.12 12:00 (~2d)
+codex · 1.000 steady 5h 100% · reset 17:00 (~5h)
+opencode-go · 0.511 conserve monthly 3% · reset 23.12 12:00 (~3w)
+```
+
+An older service without the pace read gets a labeled legacy capacity block;
+an unusable pace result gets a one-line unavailable notice. The
+`UserPromptSubmit` context envelope defaults to 1899 characters and caps at 2500.
 
 Merge these entries into the `hooks` object in Claude Code settings.json
 (for example, `~/.claude/settings.json`).
@@ -74,9 +88,12 @@ command = "agent-quota hook context --host codex"
 
 Use the same socket and service UID options as your existing hook if needed.
 `SessionStart` invalidates the caller's quota digest so the next prompt refreshes quota
-context. On each prompt the hook reads the service once within 750 ms. It
-emits on a session's first prompt or a change in model status, provider order,
-credit availability, window reset, or 10-point remaining quota bucket. An
+context. On each prompt the hook reads the service within 750 ms, once, or
+twice for an older service that needs the legacy read. It
+emits on a session's first prompt or a change in provider or model order, pace
+state, reason, eligibility, owner reserve status, binding window, window reset,
+10-point remaining quota bucket or priority revision. Score drift alone does not
+re-emit. An
 unreachable service yields one `Quota unavailable since HH:MMZ` context line
 for a tracked session that received quota context, followed by silence until
 recovery. The first successful block after recovery is delivered even if quota
@@ -103,6 +120,7 @@ agent-quota serve --home /absolute/private-home --config /absolute/config.toml
 agent-quota service-status --socket /absolute/private-home/quota.sock
 agent-quota limits --socket /absolute/private-home/quota.sock --account account-example
 agent-quota capacity --socket /absolute/private-home/quota.sock
+agent-quota capacity --pace --socket /absolute/private-home/quota.sock
 agent-quota hook context --socket /absolute/private-home/quota.sock
 agent-quota mcp --socket /absolute/private-home/quota.sock
 ```

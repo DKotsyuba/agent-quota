@@ -15,6 +15,8 @@ Clients must configure the expected service UID when it differs from their own.
 {"version":1,"method":"scope_options"}
 {"version":1,"method":"snapshot","accounts":["account-example"],"model":"model-example"}
 {"version":1,"method":"capacity","accounts":[],"model":"model-example"}
+{"version":1,"method":"pace_snapshot","accounts":["account-example"]}
+{"version":1,"method":"pace_capacity","model":"model-example"}
 ```
 
 For `snapshot`, omitted or empty `accounts` means all configured accounts;
@@ -160,6 +162,7 @@ snapshot JSON. MCP `get_quota` renders up to 20 model rows, 20 account credit
 summaries, and 20 credit rows within its 8 KiB text budget. An oversized result
 requires a narrower account or model scope. The CLI `capacity` prints the capacity
 JSON; MCP `get_capacity` renders at most 60 model rows on the same terms.
+`limits --pace` and `capacity --pace` print the [pace reads](#pace-reads).
 
 ## Capacity order
 
@@ -242,6 +245,129 @@ limits are agent-run admission state and are not applied. Like the snapshot,
 the result is an estimate at `evaluated_at`, not a reservation; a client must
 not use it as an admission fence. Automated admission uses its own snapshot
 adapter. This ranking has no redemption or spending effect.
+
+## Pace reads
+
+`pace_snapshot` and `pace_capacity` are opt-in reads added within protocol
+version 1. Their results carry `schema_version: 1` and `pace_policy_version: 1`;
+a service older than these methods answers `unsupported_method`. They use the
+scope, byte limits and safe errors of `snapshot` and `capacity` respectively,
+and evaluate one store read, configuration revision and clock per response. The
+existing `snapshot` (schema 2) and `capacity` (schema 1) fields, order, scores and
+credit meanings are unchanged. Consumers must validate the versions, required
+fields, enum values, finite numbers and timestamps they use and treat an unknown
+version or unsupported method as unavailable pace, never as capacity.
+
+### Window metrics and states
+
+At `evaluated_at` let `R` be the fresh remaining percentage, `H` the time to a
+future reset and `D` the cycle: 5h for `five_hour`, 168h for `seven_day`, the
+provider-declared minutes for Codex `min<N>`, and a 30-day estimate for
+`monthly` (`period_basis` `standard`, `provider_window` or `estimated_30d`).
+A reset up to 2% beyond its period (31 days for the monthly estimate) is
+accepted with the time share bounded to 1; further, or an unrecognized window,
+is unknown (`reset_outside_period`, `missing_period`). No period is inferred
+from observations.
+
+```text
+time_share = min(1, H / D)        even_remaining_percent = 100 * time_share
+pace_ratio = R / even_remaining_percent        surplus_pp = R - even_remaining_percent
+projected_left_pp = R - burn_percent_per_hour * H(hours)
+```
+
+A projection is `reliable` with at least one hour of same-cycle burn history,
+otherwise `insufficient_history`, and the decision is marked
+`decision_basis: "balance_only"`. A negative signed projection means run-out
+before reset; `runout_at` is published only for positive burn. States are tested
+in this order:
+
+| `pace_state` | Entry | Hysteresis |
+| --- | --- | --- |
+| `exhausted` | Active exhaustion latch (`exhaustion_latched`) or fresh 0% (`no_remaining`) | Follows the latch; after an elapsed reset, waits for fresh evidence |
+| `unknown` | Missing, stale, future-dated or unusable evidence, elapsed or missing reset, unknown period, unrepresentable metric | None; reason and last observation are kept |
+| `conserve` | Reliable negative projection (`projected_runout`) or ratio ≤ 0.75 (`behind_even_pace`) | Exits at ratio ≥ 0.90 with no negative reliable projection |
+| `burn` | Ratio ≥ 1.30 and surplus ≥ 5 pp, no negative reliable projection (`surplus_before_reset`) | Held while ratio > 1.15 and surplus ≥ 3 pp |
+| `steady` | Other pace-computable windows (`on_pace`) | Entry thresholds |
+
+The hysteresis anchor is the state recorded at ingest for the exact physical
+window, sample and reset cycle: ingest first advances the previous sample's
+state to the new observation time and then applies the new sample. A reset
+identity change or a validity gap clears it. Reads use the anchor but never
+write it, so their result can change as time passes. Usable windows have a
+dimensionless `base_score`: steady 1, conserve `0.5 + 0.25 min(1, ratio)`, burn
+`1 + min(3, ratio - 1)(1 - time_share)`. `state_until` bounds when evidence
+expires or a threshold can be crossed without a new observation.
+
+### Bindings, reserve and order
+
+Each binding (provider, account, offered and native model) is evaluated over
+all its governing windows, shared and model-scoped. Exhausted binds first,
+then unknown, then conserve (lowest score); otherwise the highest burn score,
+or steady. Ties use the earliest reset, then the exact window key. Accounts of
+a Claude subscription (a `claude-code` harness or `anthropic` auth family)
+carry `reserve`: the fresh shared `seven_day` counter (`weekly_all`) must exceed
+10%. At or below it every Claude binding of that account is `blocked` with
+`owner_reserve`; without a fresh counter it is `blocked` with
+`owner_reserve_unverified`. The reserve is independent of pace, so a 13%
+weekly window can still be `burn`. `headroom_pp` and `projected_headroom_pp`
+are signed points above the reserve now and at reset.
+
+`eligibility` is `eligible` (scored), `unverified` (unknown pace, a fallback only
+where all owner policy is verified) or `blocked`. `effective_score` is
+`base_score * effective_multiplier`, rounded to three decimals, for eligible
+bindings only. Before owner priority controls, `effective_multiplier` is 1,
+`priority_revision` is 0 and `priority_expires_at` is null: source and provider
+`priority_multiplier` weights and reset or paid credits apply only to the legacy
+reads. `reevaluate_at` is the earliest window `state_until`, capped at 300
+seconds after `evaluated_at` because scores drift with time.
+
+### Results
+
+`pace_snapshot` returns `source_epoch`, `revision`, `config_revision`,
+`priority_revision`, `evaluated_at`, `reevaluate_at`, the snapshot `coverage`,
+`accounts` and `capacity`. Each account lists `windows` with exact `lane`,
+`source` and `window`, a safe `label` and `scope` (`shared` or `model`), raw
+`observed_at`, `valid_until`, `reset_at`, `last_remaining_percent`, `latched`,
+and the metrics above with `pace_state` and `reason_code`. Its `bindings` give
+`provider`, `model`, `native_model`, `governing_windows`, `binding_window`,
+`pace_state`, `eligibility`, `reason_code`, `base_score`,
+`effective_multiplier`, `effective_score`, `valid_until`, `reserve`,
+`priority_expires_at`, `evidence` and `newest_observed_at`. `capacity` is the
+account-free projection below over the same accounts.
+
+`pace_capacity` reads every configured account and returns the producer fields,
+`coverage` (`state`, `incomplete`) and `providers`:
+
+```json
+{"schema_version":1,"pace_policy_version":1,"source_epoch":"...","revision":12,
+ "config_revision":"...","priority_revision":0,"evaluated_at":1796212800.0,
+ "reevaluate_at":1796213100.0,"coverage":{"state":"complete","incomplete":false},
+ "providers":[{"provider":"claude","score":2.35,"pace_state":"burn","eligibility":"eligible",
+   "models":[{"model":"claude-opus-5-5","native_model":"claude-opus-5-5","pace_state":"burn",
+     "eligibility":"eligible","reason_code":"surplus_before_reset","base_score":2.3502,
+     "effective_multiplier":1.0,"effective_score":2.35,"valid_until":1796213700.0,
+     "reserve":{"threshold_percent":10.0,"status":"clear","remaining_percent":13.0,
+       "headroom_pp":3.0,"projected_headroom_pp":0.3},
+     "priority_expires_at":null,"evidence":"fresh","newest_observed_at":1796212740.0,
+     "binding_window":{"window":"seven_day","label":"7d","scope":"shared","pace_state":"burn",
+       "reason_code":"surplus_before_reset","remaining_percent":13.0,"reset_at":1796245200.0,
+       "period_seconds":604800.0,"period_basis":"standard","time_share":0.0536,
+       "even_remaining_percent":5.357,"pace_ratio":2.427,"surplus_pp":7.643,
+       "burn_percent_per_hour":0.3,"projected_left_pp":10.3,"projection_status":"reliable",
+       "decision_basis":"projection","runout_at":1796368800.0,"base_score":2.3502,"...":"..."},
+     "windows":["... governing windows, binding window first, at most 8 ..."]}]}]}
+```
+
+Each model takes its highest effective eligible binding, ties by exact account
+and native model, or otherwise the best unverified or blocked binding for its
+details. Models sort by eligibility, descending `effective_score` and model ID;
+providers by best model eligibility, `score` and name. Rows with complete fresh
+evidence therefore sort ahead of unknown ones. No account, pool, lane, source,
+binding or credential identity is returned. `coverage.incomplete` is true when
+collection coverage is not `complete` or any ranked binding is unknown. Like
+the other reads, the result is an estimate at `evaluated_at`, not a reservation:
+recheck before each new launch, because one launch can consume more than the
+headroom and concurrent starts can see the same observation.
 
 ## Reset-credit redemption
 

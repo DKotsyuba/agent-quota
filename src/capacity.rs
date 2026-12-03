@@ -930,7 +930,7 @@ pub(crate) fn hook_block(capacity: Value, limit: usize) -> Option<HookBlock> {
             .iter()
             .map(|provider| provider_line(provider, capacity.evaluated_at)),
     );
-    let text = truncate_lines(&lines, limit.min(HOOK_HARD_LIMIT_CHARS));
+    let text = truncate_lines(&lines, limit.min(HOOK_HARD_LIMIT_CHARS), HOOK_OMITTED);
     if text.is_empty() {
         return None;
     }
@@ -940,8 +940,8 @@ pub(crate) fn hook_block(capacity: Value, limit: usize) -> Option<HookBlock> {
     })
 }
 
-/// Keeps the header and whole following lines, appending the omission notice when needed.
-fn truncate_lines(lines: &[String], limit: usize) -> String {
+/// Keeps the header and whole following lines, appending `omitted` when needed.
+pub(crate) fn truncate_lines(lines: &[String], limit: usize, omitted: &str) -> String {
     let full = lines.join("\n");
     if full.chars().count() <= limit {
         return full;
@@ -949,7 +949,7 @@ fn truncate_lines(lines: &[String], limit: usize) -> String {
     let Some(header) = lines.first() else {
         return String::new();
     };
-    let notice = HOOK_OMITTED.chars().count();
+    let notice = omitted.chars().count();
     let mut used = header.chars().count();
     if used + 1 + notice > limit {
         return String::new();
@@ -963,7 +963,7 @@ fn truncate_lines(lines: &[String], limit: usize) -> String {
         used = next;
         kept.push(line);
     }
-    kept.push(HOOK_OMITTED);
+    kept.push(omitted);
     kept.join("\n")
 }
 

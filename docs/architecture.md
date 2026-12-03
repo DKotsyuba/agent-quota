@@ -51,6 +51,10 @@ The account-free capacity order uses Agent Run's window score and tie rules,
 with a credit adjustment for usable reset and paid capacity. A scored model
 row publishes its native lane and window details from the account and lane
 that supplied its best plan priority. See the [capacity API](api.md#capacity-order).
+The versioned [pace reads](api.md#pace-reads) add a quota-only order by even-use
+balance per physical window, with burn/steady/conserve states, the Claude weekly
+owner reserve and hysteresis anchors that only ingest writes. The hook reads
+that order; legacy reads keep their schemas and meanings.
 A service result is a timed observation, not a reservation or an atomic promise
 about a later agent-run launch. The owner chose unknown fallback when this
 service is unavailable; native quota refusals are not sent back to this service.

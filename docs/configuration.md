@@ -62,13 +62,21 @@ Every agent-run provider that should appear in the order needs at least one
 source; one without a collector uses `limits_source = "none"` and stays
 `unknown`. Changing a weight changes the configuration revision, so coverage is
 `partial` until the next completed collection round under that revision. The
-weights affect only the capacity order; collection and `get_quota` are unchanged.
+weights affect only the legacy capacity order; collection, `get_quota` and the
+[pace reads](api.md#pace-reads) are unchanged. The pace order is quota-only and
+uses an effective multiplier of 1 until owner priority controls exist.
 
 Both credit settings accept numbers from `0.0` to `2.0`. The reset floor is
 applied before the historical reset multiplier `1 + n/(n + 1)`; a zero floor
 keeps that multiplier on positive plan scores. A zero paid bonus removes the
 paid-credit increase. These settings affect the order reported by
-`capacity`, `get_capacity` and the hook. They do not authorize credit spending.
+`capacity` and `get_capacity`, not the pace order used by the hook. They do not
+authorize credit spending.
+
+Pace thresholds, the 10% Claude weekly owner reserve and the score formulas are
+fixed by pace policy version 1 and have no configuration keys. A source is a
+Claude subscription for the reserve when its harness is `claude-code` or its
+`auth_family` is `anthropic`; all bindings of that account share the reserve.
 
 ## Reset-credit redemption
 
