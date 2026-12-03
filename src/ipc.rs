@@ -1,5 +1,7 @@
 //! Bounded local IPC authenticated by operating-system credentials. Reads are open to
 //! allowed peers; ingestion, redemption requests and launcher steps have their own grants.
+//! Priority writes reach the service with the peer UID, which it checks against
+//! the configured writers.
 //!
 //! The socket directory and service UID are trusted administration boundaries.
 //! Callers must signal shutdown and await `serve`; dropping its future is not a
@@ -61,6 +63,33 @@ pub(crate) struct Request {
     /// Executor verdict submitted by the owner-only `redeem_report`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<Value>,
+    /// Provider alias targeted by `priority_set` or `priority_clear`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// Owner factor of `priority_set`, 0.5–3.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multiplier: Option<f64>,
+    /// `true` for a "do not use" rule of `priority_set`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excluded: Option<bool>,
+    /// `until_reset`, `day` or `forever`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiry: Option<String>,
+    /// Optional short owner note of `priority_set`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Compare-and-set priority revision of a priority write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
+    /// Page size of `priority_audit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// Audit cursor: return entries with a smaller `id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<i64>,
+    /// Authenticated peer UID, set by the server after accepting the connection.
+    #[serde(skip)]
+    pub peer_uid: Option<u32>,
 }
 
 impl Request {
@@ -69,6 +98,27 @@ impl Request {
         self.account.is_none()
             && self.credit_id.is_none()
             && self.request_id.is_none()
+            && self.outcome.is_none()
+            && self.unprioritized()
+    }
+
+    /// True when none of the priority-only fields is present.
+    fn unprioritized(&self) -> bool {
+        self.provider.is_none()
+            && self.multiplier.is_none()
+            && self.excluded.is_none()
+            && self.expiry.is_none()
+            && self.reason.is_none()
+            && self.expected_revision.is_none()
+            && self.limit.is_none()
+            && self.before.is_none()
+    }
+
+    /// True when no read, ingest or redemption field other than `request_id` is present.
+    fn priority_only(&self) -> bool {
+        self.unscoped()
+            && self.account.is_none()
+            && self.credit_id.is_none()
             && self.outcome.is_none()
     }
 
@@ -99,7 +149,12 @@ fn owner_method(method: &str) -> bool {
 fn mutating_method(method: &str) -> bool {
     matches!(
         method,
-        "ingest" | "redeem_reset_credit" | "redeem_claim" | "redeem_report"
+        "ingest"
+            | "redeem_reset_credit"
+            | "redeem_claim"
+            | "redeem_report"
+            | "priority_set"
+            | "priority_clear"
     )
 }
 
@@ -162,6 +217,9 @@ fn safe_error(code: &str) -> bool {
             | "outcome_unknown"
             | "unknown_request"
             | "request_conflict"
+            | "priority_writes_disabled"
+            | "unknown_provider"
+            | "reset_unavailable"
     )
 }
 
@@ -208,6 +266,54 @@ fn validate_request(request: &Request) -> Result<(), &'static str> {
             return Ok(());
         }
         "redeem_reset_credit" | "redeem_status" | "redeem_claim" | "redeem_report" => {
+            return Err("invalid_request");
+        }
+        "priority_list" if request.plain() && request.unscoped() => return Ok(()),
+        "priority_audit"
+            if request.priority_only()
+                && request.request_id.is_none()
+                && request.provider.is_none()
+                && request.multiplier.is_none()
+                && request.excluded.is_none()
+                && request.expiry.is_none()
+                && request.reason.is_none()
+                && request.expected_revision.is_none()
+                && request.limit.is_none_or(|limit| limit >= 1)
+                && request.before.is_none_or(|before| before >= 1) =>
+        {
+            return Ok(());
+        }
+        "priority_set"
+            if request.priority_only()
+                && short_text(&request.provider)
+                && short_text(&request.request_id)
+                && short_text(&request.expiry)
+                && request.expected_revision.is_some()
+                && (request.multiplier.is_some() || request.excluded.is_some())
+                && request
+                    .reason
+                    .as_ref()
+                    .is_none_or(|reason| reason.len() <= 1024)
+                && request.limit.is_none()
+                && request.before.is_none() =>
+        {
+            return Ok(());
+        }
+        "priority_clear"
+            if request.priority_only()
+                && short_text(&request.provider)
+                && short_text(&request.request_id)
+                && request.expected_revision.is_some()
+                && request.multiplier.is_none()
+                && request.excluded.is_none()
+                && request.expiry.is_none()
+                && request.reason.is_none()
+                && request.limit.is_none()
+                && request.before.is_none() =>
+        {
+            return Ok(());
+        }
+        "priority_list" | "priority_audit" | "priority_set" | "priority_clear" => {
             return Err("invalid_request");
         }
         _ if !request.plain() => return Err("invalid_request"),
@@ -577,6 +683,7 @@ async fn connection<F>(
     mut stream: UnixStream,
     handler: Arc<F>,
     mut stop: watch::Receiver<bool>,
+    peer_uid: u32,
     is_owner: bool,
     may_redeem: bool,
 ) -> Result<(), &'static str>
@@ -596,7 +703,7 @@ where
             {
                 Reply::error("invalid_request")
             }
-            Ok(request) => match validate_request(&request) {
+            Ok(mut request) => match validate_request(&request) {
                 Ok(()) if owner_method(&request.method) && !is_owner => {
                     Reply::error("unauthorized")
                 }
@@ -607,6 +714,7 @@ where
                     if Instant::now() >= deadline || *stop.borrow() {
                         return Ok(());
                     }
+                    request.peer_uid = Some(peer_uid);
                     // Keep this handle until actual completion; a started blocking
                     // closure cannot be cancelled by a Tokio deadline or abort.
                     tokio::task::spawn_blocking(move || handler(request))
@@ -727,7 +835,7 @@ where
                 if connections.len() >= MAX_CONNECTIONS || !authorized(owner_uid(), &allowed_uids, peer.uid()) {
                     continue;
                 }
-                connections.spawn(connection(stream, Arc::clone(&handler), stop_rx.clone(), peer.uid() == owner_uid(), redeem_uids.contains(&peer.uid())));
+                connections.spawn(connection(stream, Arc::clone(&handler), stop_rx.clone(), peer.uid(), peer.uid() == owner_uid(), redeem_uids.contains(&peer.uid())));
             },
         }
     }
@@ -895,6 +1003,65 @@ mod tests {
         assert_eq!(fs::read_dir(dir.path()).expect("directory").count(), 1);
     }
 
+    /// Priority methods reach the handler with the peer UID; their field sets are exact.
+    #[tokio::test]
+    async fn priority_requests_carry_peer_uid_and_exact_fields() {
+        let id = "11111111-1111-4111-8111-111111111111";
+        let (mut client, server) = UnixStream::pair().expect("socket pair");
+        let handler = Arc::new(|request: Request| {
+            Reply::ok(serde_json::json!({"method":request.method,"peer":request.peer_uid}))
+        });
+        let (_stop, receiver) = watch::channel(false);
+        let task = tokio::spawn(connection(server, handler, receiver, 4242, false, false));
+        let set = serde_json::json!({"version":1,"method":"priority_set","provider":"glm",
+            "multiplier":2.0,"expiry":"day","reason":"burn","expected_revision":3,"request_id":id});
+        client
+            .write_all(format!("{set}\n").as_bytes())
+            .await
+            .expect("write");
+        let frame = read_frame(&mut client, MAX_REPLY).await.expect("reply");
+        let reply: Value = serde_json::from_slice(&frame).expect("reply JSON");
+        assert_eq!(
+            reply["result"],
+            serde_json::json!({"method":"priority_set","peer":4242})
+        );
+        task.await.expect("joined").expect("clean connection");
+        assert!(mutating_method("priority_set") && mutating_method("priority_clear"));
+        for good in [
+            serde_json::json!({"version":1,"method":"priority_list"}),
+            serde_json::json!({"version":1,"method":"priority_audit","limit":10,"before":5}),
+            serde_json::json!({"version":1,"method":"priority_set","provider":"glm","excluded":true,
+                "expiry":"forever","expected_revision":0,"request_id":id}),
+            serde_json::json!({"version":1,"method":"priority_clear","provider":"glm",
+                "expected_revision":0,"request_id":id}),
+        ] {
+            let request: Request = serde_json::from_value(good).expect("request shape");
+            assert_eq!(validate_request(&request), Ok(()));
+        }
+        for bad in [
+            serde_json::json!({"version":1,"method":"priority_list","provider":"glm"}),
+            serde_json::json!({"version":1,"method":"priority_audit","limit":0}),
+            serde_json::json!({"version":1,"method":"priority_audit","request_id":id}),
+            serde_json::json!({"version":1,"method":"priority_set","provider":"glm","multiplier":2.0,
+                "expiry":"day","request_id":id}),
+            serde_json::json!({"version":1,"method":"priority_set","provider":"glm",
+                "expiry":"day","expected_revision":0,"request_id":id}),
+            serde_json::json!({"version":1,"method":"priority_clear","provider":"glm","expiry":"day",
+                "expected_revision":0,"request_id":id}),
+            serde_json::json!({"version":1,"method":"snapshot","provider":"glm"}),
+        ] {
+            let request: Request = serde_json::from_value(bad).expect("request shape");
+            assert_eq!(validate_request(&request), Err("invalid_request"));
+        }
+        // The server-set UID cannot be supplied by a client.
+        assert!(
+            serde_json::from_value::<Request>(
+                serde_json::json!({"version":1,"method":"priority_list","peer_uid":0})
+            )
+            .is_err()
+        );
+    }
+
     /// Redemption methods need their own grant; launcher methods need the owner UID.
     /// Being the owner or an allowlisted reader is not enough for either the other way.
     #[tokio::test]
@@ -920,7 +1087,9 @@ mod tests {
             let (mut client, server) = UnixStream::pair().expect("socket pair");
             let handler = Arc::new(|request: Request| Reply::ok(Value::String(request.method)));
             let (_stop, receiver) = watch::channel(false);
-            let task = tokio::spawn(connection(server, handler, receiver, is_owner, may_redeem));
+            let task = tokio::spawn(connection(
+                server, handler, receiver, 0, is_owner, may_redeem,
+            ));
             client
                 .write_all(format!("{}\n", request(method)).as_bytes())
                 .await
@@ -958,7 +1127,7 @@ mod tests {
             Reply::ok(Value::Null)
         });
         let (_stop, receiver) = watch::channel(false);
-        let task = tokio::spawn(connection(server, handler, receiver, false, false));
+        let task = tokio::spawn(connection(server, handler, receiver, 0, false, false));
         let req = Request {
             version: 1,
             method: "ingest".into(),

@@ -696,7 +696,7 @@ pub(crate) struct Decision {
     pub eligibility: Eligibility,
     pub reason_code: &'static str,
     pub base_score: Option<f64>,
-    /// Manual and baseline weight; 1 until owner controls exist.
+    /// Active owner priority factor; 1 without a rule or for an exclusion.
     pub effective_multiplier: f64,
     /// Rounded `base_score * effective_multiplier` of an eligible binding.
     pub effective_score: Option<f64>,
@@ -704,7 +704,7 @@ pub(crate) struct Decision {
     pub valid_until: Option<f64>,
     /// Owner reserve applicable to this binding.
     pub reserve: Option<OwnerReserve>,
-    /// Expiry of an active owner priority rule; none before manual controls.
+    /// Expiry of the active owner priority rule; null without a rule or for `forever`.
     pub priority_expires_at: Option<f64>,
 }
 
@@ -757,6 +757,44 @@ pub(crate) fn decide(
         },
         binding,
     )
+}
+
+/// An owner priority rule that is active at the evaluation time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PriorityRule {
+    /// Factor in 0.5..=3.0 applied to the base score; ignored when excluded.
+    pub multiplier: f64,
+    /// "Do not use": blocks the binding and takes precedence over any factor.
+    pub excluded: bool,
+    /// Exclusive end of the rule, or none for a rule without expiry.
+    pub expires_at: Option<f64>,
+}
+
+/// Applies an active owner rule to a decided binding.
+///
+/// An excluded binding becomes `blocked` with `owner_excluded` and loses its
+/// effective score. Otherwise the factor scales the base score of an eligible
+/// binding; blocked or unverified bindings keep a null effective score.
+pub(crate) fn apply_priority(decision: &mut Decision, rule: Option<&PriorityRule>) {
+    let Some(rule) = rule else {
+        return;
+    };
+    decision.priority_expires_at = rule.expires_at;
+    if rule.excluded {
+        decision.eligibility = Eligibility::Blocked;
+        decision.reason_code = "owner_excluded";
+        decision.effective_score = None;
+        return;
+    }
+    decision.effective_multiplier = rule.multiplier;
+    decision.effective_score = (decision.eligibility == Eligibility::Eligible)
+        .then(|| {
+            decision
+                .base_score
+                .map(|score| round_score(score * rule.multiplier))
+        })
+        .flatten()
+        .and_then(finite);
 }
 
 #[cfg(test)]

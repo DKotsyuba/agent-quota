@@ -13,6 +13,7 @@ mod hook;
 mod ipc;
 mod pace;
 mod pace_view;
+mod priority;
 mod process;
 mod quota;
 mod redeem;
@@ -144,6 +145,11 @@ enum Commands {
         #[arg(long)]
         wait: Option<u64>,
     },
+    /// Read or change owner priority rules (`priority_*` methods).
+    Priority {
+        #[command(subcommand)]
+        command: PriorityCommand,
+    },
     /// Launcher step, as the service user: take the account's pending redemption.
     RedeemClaim {
         #[arg(long)]
@@ -236,6 +242,74 @@ enum HookCommand {
         /// Character budget for the block; capped at 2500.
         #[arg(long, default_value_t = capacity::HOOK_DEFAULT_CHARS)]
         max_chars: usize,
+    },
+}
+
+/// Owner priority subcommands; writes need a UID in `[priority] writer_uids`.
+#[derive(Subcommand)]
+enum PriorityCommand {
+    /// Print the priority revision, providers with their until-reset deadline and rules.
+    List {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        server_uid: Option<u32>,
+    },
+    /// Set a provider factor (0.5–3.0) or exclude the provider.
+    Set {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        server_uid: Option<u32>,
+        #[arg(long)]
+        provider: String,
+        /// Factor applied to the provider's pace scores.
+        #[arg(
+            long,
+            required_unless_present = "excluded",
+            conflicts_with = "excluded"
+        )]
+        multiplier: Option<f64>,
+        /// "Do not use" the provider.
+        #[arg(long)]
+        excluded: bool,
+        /// `until_reset`, `day` or `forever`.
+        #[arg(long)]
+        expiry: String,
+        #[arg(long)]
+        reason: Option<String>,
+        /// Compare-and-set revision; the current one is read first when omitted.
+        #[arg(long)]
+        expected_revision: Option<u64>,
+        /// Version-4 UUID identifying this change; generated when omitted.
+        #[arg(long)]
+        request_id: Option<String>,
+    },
+    /// Remove a provider's rule.
+    Clear {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        server_uid: Option<u32>,
+        #[arg(long)]
+        provider: String,
+        #[arg(long)]
+        expected_revision: Option<u64>,
+        #[arg(long)]
+        request_id: Option<String>,
+    },
+    /// Print one audit page, newest first.
+    Audit {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        server_uid: Option<u32>,
+        /// Page size, 1–200 (default 50).
+        #[arg(long)]
+        limit: Option<u32>,
+        /// Return entries older than this audit id (`next_before` of the previous page).
+        #[arg(long)]
+        before: Option<i64>,
     },
 }
 
@@ -871,6 +945,128 @@ async fn redeem_client(
     }
 }
 
+/// Runs one priority subcommand and prints the service result as JSON.
+///
+/// Exit status: 0 for a read or an applied write, 2 for a revision conflict,
+/// 1 for an error. A lost write reply is resolved by resending the same request
+/// id, which returns the original result.
+async fn priority_client(command: PriorityCommand) -> ExitCode {
+    let (socket, server_uid) = match &command {
+        PriorityCommand::List { socket, server_uid }
+        | PriorityCommand::Set {
+            socket, server_uid, ..
+        }
+        | PriorityCommand::Clear {
+            socket, server_uid, ..
+        }
+        | PriorityCommand::Audit {
+            socket, server_uid, ..
+        } => (socket.clone(), *server_uid),
+    };
+    let path = match socket_path(socket) {
+        Ok(path) => path,
+        Err(code) => {
+            eprintln!("quota priority: {code}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let uid = server_uid.unwrap_or_else(ipc::owner_uid);
+    let request = |method: &str| ipc::Request {
+        version: 1,
+        method: method.into(),
+        ..Default::default()
+    };
+    let current_revision = || async {
+        redeem_call(&path, uid, request("priority_list"))
+            .await
+            .and_then(|value| {
+                value["priority_revision"]
+                    .as_u64()
+                    .ok_or_else(|| "invalid_response".to_owned())
+            })
+    };
+    let write = match command {
+        PriorityCommand::List { .. } => Err(request("priority_list")),
+        PriorityCommand::Audit { limit, before, .. } => Err(ipc::Request {
+            limit,
+            before,
+            ..request("priority_audit")
+        }),
+        PriorityCommand::Set {
+            provider,
+            multiplier,
+            excluded,
+            expiry,
+            reason,
+            expected_revision,
+            request_id,
+            ..
+        } => Ok((
+            ipc::Request {
+                provider: Some(provider),
+                multiplier,
+                excluded: excluded.then_some(true),
+                expiry: Some(expiry),
+                reason,
+                ..request("priority_set")
+            },
+            expected_revision,
+            request_id,
+        )),
+        PriorityCommand::Clear {
+            provider,
+            expected_revision,
+            request_id,
+            ..
+        } => Ok((
+            ipc::Request {
+                provider: Some(provider),
+                ..request("priority_clear")
+            },
+            expected_revision,
+            request_id,
+        )),
+    };
+    let result = match write {
+        Err(read) => redeem_call(&path, uid, read).await,
+        Ok((mut change, expected, request_id)) => {
+            let prepared = async {
+                let expected = match expected {
+                    Some(revision) => revision,
+                    None => current_revision().await?,
+                };
+                let id = request_id.map_or_else(redeem::new_request_id, Ok)?;
+                Ok::<_, String>((expected, id))
+            };
+            match prepared.await {
+                Err(code) => Err(code),
+                Ok((expected, id)) => {
+                    change.expected_revision = Some(expected);
+                    change.request_id = Some(id.clone());
+                    match redeem_call(&path, uid, change.clone()).await {
+                        Err(code) if code == "outcome_unknown" => {
+                            redeem_call(&path, uid, change).await
+                        }
+                        other => other,
+                    }
+                    .map_err(|code| format!("{code} (request_id {id})"))
+                }
+            }
+        }
+    };
+    match result {
+        Ok(value) => {
+            let conflict = value["status"] == "conflict";
+            let printed = print_json(&value);
+            if conflict { ExitCode::from(2) } else { printed }
+        }
+        Err(code) => {
+            eprintln!("quota priority: {code}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// Writes one compact nonsecret launcher message to stdout.
 fn print_line(value: &serde_json::Value) -> ExitCode {
     use std::io::Write;
@@ -1176,6 +1372,7 @@ async fn main() -> ExitCode {
             request_id,
             wait,
         } => redeem_client(socket, server_uid, account, credit, request_id, wait).await,
+        Commands::Priority { command } => priority_client(command).await,
         Commands::RedeemClaim { socket, account } => redeem_claim(socket, account).await,
         Commands::RedeemExecute {
             home,

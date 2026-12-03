@@ -8,13 +8,15 @@ use crate::{
     forecast::{self, Forecast, Key, Sample, WindowExplanation},
     pace,
     pace_view::{self, BindingView, PaceAccountView, PaceWindowView},
+    priority,
     quota::{
         AccountId, CollectorScope, MAX_OUTPUT_MODELS, MAX_OUTPUT_WINDOWS,
         normalize_collector_output,
     },
     redeem, refresh,
     store::{
-        AccountQuotaHistory, ExhaustionLatch, QuotaStore, RedeemError, StoreError, StoredWindow,
+        AccountQuotaHistory, ExhaustionLatch, PriorityError, QuotaStore, RedeemError, StoreError,
+        StoredWindow,
     },
 };
 use serde::Serialize;
@@ -593,6 +595,178 @@ impl Engine {
             record.reason.as_deref().unwrap_or("none")
         );
         serde_json::to_value(record).map_err(|_| "internal_error")
+    }
+
+    /// Lists owner priority rules, configured providers and their `until_reset` deadline.
+    pub(crate) fn priority_list(&self, peer: Option<u32>) -> Result<Value, &'static str> {
+        self.priority_list_at(peer, now())
+    }
+
+    /// Builds `priority_list` at one evaluation clock.
+    fn priority_list_at(&self, peer: Option<u32>, at: f64) -> Result<Value, &'static str> {
+        let settings = self.current_settings()?;
+        let resets = self.until_reset(&settings, at);
+        let mut providers: Vec<&str> = Vec::new();
+        for source in &settings.config.sources {
+            if !providers.contains(&source.provider.as_str()) {
+                providers.push(&source.provider);
+            }
+        }
+        let (revision, rules) = self
+            .store
+            .lock()
+            .map_err(|_| "internal_error")?
+            .priority_rules()
+            .map_err(priority_error)?;
+        let writers = &settings.config.priority.writer_uids;
+        Ok(json!({
+            "priority_revision": revision,
+            "evaluated_at": at,
+            "writes_enabled": !writers.is_empty(),
+            "can_write": peer.is_some_and(|uid| writers.contains(&uid)),
+            "providers": providers.iter().map(|provider| json!({
+                "provider": provider,
+                "until_reset_at": resets.get(*provider),
+            })).collect::<Vec<_>>(),
+            "rules": rules.iter().map(|rule| rule.listed(at)).collect::<Vec<_>>(),
+        }))
+    }
+
+    /// Reset of each provider's binding window, from the pace order without owner rules.
+    ///
+    /// The first model of the provider's order with fresh evidence and a future
+    /// binding-window reset decides; a provider without one is absent. A failed
+    /// read yields no deadlines.
+    fn until_reset(&self, settings: &Settings, at: f64) -> BTreeMap<String, f64> {
+        let Ok(collected) = self.collect_locked(settings, &[], None, at) else {
+            return BTreeMap::new();
+        };
+        let paces: Vec<&PaceAccountView> = collected.views.iter().map(|view| &view.pace).collect();
+        let order = pace_view::rank(&settings.config, &paces, collected.meta(self, settings, at));
+        order
+            .providers
+            .into_iter()
+            .filter_map(|provider| {
+                provider
+                    .models
+                    .iter()
+                    .filter(|model| model.pace_state != pace::PaceState::Unknown)
+                    .filter_map(|model| model.binding_window.as_ref()?.reset_at)
+                    .find(|reset| reset.is_finite() && *reset > at)
+                    .map(|reset| (provider.provider, reset))
+            })
+            .collect()
+    }
+
+    /// Applies one authorized `priority_set` or `priority_clear` under compare-and-set.
+    pub(crate) fn priority_change(
+        &self,
+        change: priority::Change,
+        peer: Option<u32>,
+    ) -> Result<Value, &'static str> {
+        self.priority_change_at(change, peer, now())
+    }
+
+    /// Applies a priority write at one server clock.
+    fn priority_change_at(
+        &self,
+        change: priority::Change,
+        peer: Option<u32>,
+        at: f64,
+    ) -> Result<Value, &'static str> {
+        let settings = self.current_settings()?;
+        let writers = &settings.config.priority.writer_uids;
+        if writers.is_empty() {
+            return Err("priority_writes_disabled");
+        }
+        let actor = peer
+            .filter(|uid| writers.contains(uid))
+            .ok_or("unauthorized")?;
+        let configured = settings
+            .config
+            .sources
+            .iter()
+            .any(|source| source.provider == change.provider);
+        if let Some(result) = self
+            .store
+            .lock()
+            .map_err(|_| "internal_error")?
+            .priority_replay(&change, actor)
+            .map_err(priority_error)?
+        {
+            return Ok(result);
+        }
+        let expires_at = match change.set.as_ref().map(|set| set.expiry) {
+            _ if !configured && change.set.is_some() => return Err("unknown_provider"),
+            None | Some(priority::Expiry::Forever) => None,
+            Some(priority::Expiry::Day) => Some(at + priority::DAY_SECONDS),
+            Some(priority::Expiry::UntilReset) => Some(
+                *self
+                    .until_reset(&settings, at)
+                    .get(&change.provider)
+                    .ok_or("reset_unavailable")?,
+            ),
+        };
+        let mut store = self.store.lock().map_err(|_| "internal_error")?;
+        if !configured
+            && !store
+                .priority_rules()
+                .map_err(priority_error)?
+                .1
+                .iter()
+                .any(|rule| rule.provider == change.provider)
+        {
+            return Err("unknown_provider");
+        }
+        let result = store
+            .priority_write(&change, expires_at, actor, at)
+            .map_err(priority_error)?;
+        if result["status"] == "applied" && result["replayed"] == false {
+            eprintln!(
+                "quota priority: revision {} provider {} {} by uid {actor}",
+                result["priority_revision"],
+                change.provider,
+                if change.set.is_some() { "set" } else { "clear" },
+            );
+        }
+        Ok(result)
+    }
+
+    /// Reads one page of the priority audit, newest first.
+    pub(crate) fn priority_audit(
+        &self,
+        limit: Option<u32>,
+        before: Option<i64>,
+    ) -> Result<Value, &'static str> {
+        self.priority_audit_at(limit, before, now())
+    }
+
+    /// Reads an audit page and marks entries whose new rule has expired by `at`.
+    fn priority_audit_at(
+        &self,
+        limit: Option<u32>,
+        before: Option<i64>,
+        at: f64,
+    ) -> Result<Value, &'static str> {
+        let limit = limit.map_or(priority::AUDIT_DEFAULT_LIMIT, |limit| limit as usize);
+        if limit == 0 || limit > priority::AUDIT_MAX_LIMIT || before.is_some_and(|id| id < 1) {
+            return Err("invalid_request");
+        }
+        let store = self.store.lock().map_err(|_| "internal_error")?;
+        let (revision, _) = store.priority_rules().map_err(priority_error)?;
+        let mut entries = store
+            .priority_audit(before, limit + 1)
+            .map_err(priority_error)?;
+        drop(store);
+        let more = entries.len() > limit;
+        entries.truncate(limit);
+        let next_before = more.then(|| entries.last().map(|entry| entry.id)).flatten();
+        Ok(json!({
+            "priority_revision": revision,
+            "evaluated_at": at,
+            "entries": entries.iter().map(|entry| entry.listed(at)).collect::<Vec<_>>(),
+            "next_before": next_before,
+        }))
     }
 
     /// Runs collections without overlap until shutdown, preserving the configured cadence.
@@ -1803,6 +1977,339 @@ instance = "fixture-instance"
         assert!(fresh["reevaluate_at"].as_f64().unwrap() <= next + pace::REFRESH_CAP_SECONDS);
     }
 
+    const OWNER: u32 = 1000;
+
+    /// Pace engine with an OpenCode Go weekly burn above a conserving Claude account.
+    fn priority_engine(writers: &str) -> (tempfile::TempDir, Arc<Engine>) {
+        let (root, engine) = pace_engine();
+        if !writers.is_empty() {
+            let path = root.path().join("config.toml");
+            let mut text = std::fs::read_to_string(&path).unwrap();
+            text.push_str(&format!("[priority]\nwriter_uids = {writers}\n"));
+            std::fs::write(&path, text).unwrap();
+        }
+        const KIMI: &[&str] = &["kimi"];
+        let weekly = [
+            ("primary", "five_hour", KIMI, 100.0, None),
+            (
+                "primary",
+                "seven_day",
+                KIMI,
+                90.0,
+                Some(PACE_NOW + 100.0 * 3600.0),
+            ),
+        ];
+        pace_record(&engine, "oc-acct", &weekly, json!({}), PACE_NOW);
+        pace_record(
+            &engine,
+            "claude-acct",
+            &claude_windows(13.0),
+            json!({}),
+            PACE_NOW,
+        );
+        (root, engine)
+    }
+
+    /// Builds a priority write as the IPC layer would.
+    fn change(
+        provider: &str,
+        set: Option<(Option<f64>, Option<bool>, &str)>,
+        expected: u64,
+        id: &str,
+    ) -> priority::Change {
+        let mut request = crate::ipc::Request {
+            version: 1,
+            method: if set.is_some() {
+                "priority_set"
+            } else {
+                "priority_clear"
+            }
+            .into(),
+            provider: Some(provider.into()),
+            expected_revision: Some(expected),
+            request_id: Some(id.into()),
+            ..Default::default()
+        };
+        if let Some((multiplier, excluded, expiry)) = set {
+            request.multiplier = multiplier;
+            request.excluded = excluded;
+            request.expiry = Some(expiry.into());
+        }
+        priority_change(&request).unwrap()
+    }
+
+    /// Provider order of a pace capacity result.
+    fn order(capacity: &Value) -> Vec<&str> {
+        capacity["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|provider| provider["provider"].as_str().unwrap())
+            .collect()
+    }
+
+    const ID1: &str = "11111111-1111-4111-8111-111111111111";
+    const ID2: &str = "22222222-2222-4222-8222-222222222222";
+    const ID3: &str = "33333333-3333-4333-8333-333333333333";
+    const ID4: &str = "44444444-4444-4444-8444-444444444444";
+
+    /// Writes are refused without a configured writer and for unlisted peers.
+    #[test]
+    fn priority_writes_require_a_listed_writer() {
+        let (_root, engine) = priority_engine("");
+        let set = || change("claude", Some((Some(2.0), None, "day")), 0, ID1);
+        assert_eq!(
+            engine.priority_change_at(set(), Some(OWNER), PACE_NOW),
+            Err("priority_writes_disabled")
+        );
+        let (_root, engine) = priority_engine("[1000]");
+        for peer in [None, Some(OWNER + 1)] {
+            assert_eq!(
+                engine.priority_change_at(set(), peer, PACE_NOW),
+                Err("unauthorized")
+            );
+        }
+        let list = engine.priority_list_at(Some(OWNER + 1), PACE_NOW).unwrap();
+        assert_eq!(list["priority_revision"], 0);
+        assert_eq!(list["writes_enabled"], true);
+        assert_eq!(list["can_write"], false);
+        assert_eq!(list["rules"], json!([]));
+        assert_eq!(
+            engine.priority_list_at(Some(OWNER), PACE_NOW).unwrap()["can_write"],
+            true
+        );
+        assert_eq!(
+            engine.priority_change_at(
+                change("glm", Some((Some(2.0), None, "day")), 0, ID1),
+                Some(OWNER),
+                PACE_NOW
+            ),
+            Err("unknown_provider")
+        );
+        // Neither request was recorded.
+        assert_eq!(
+            engine.priority_audit_at(None, None, PACE_NOW).unwrap()["entries"],
+            json!([])
+        );
+    }
+
+    /// A factor reorders providers, an exclusion blocks one, both expire at
+    /// evaluation time, and the hook line shows them.
+    #[test]
+    fn priority_rules_reorder_exclude_and_expire() {
+        let (_root, engine) = priority_engine("[1000]");
+        let before = engine.pace_capacity_at(None, PACE_NOW).unwrap();
+        assert_eq!(order(&before), ["opencode-go", "claude"]);
+        assert_eq!(before["priority_revision"], 0);
+
+        let applied = engine
+            .priority_change_at(
+                change("claude", Some((Some(3.0), None, "day")), 0, ID1),
+                Some(OWNER),
+                PACE_NOW,
+            )
+            .unwrap();
+        assert_eq!(applied["status"], "applied");
+        assert_eq!(applied["priority_revision"], 1);
+        assert_eq!(applied["previous"], Value::Null);
+        assert_eq!(applied["rule"]["expires_at"], PACE_NOW + 86_400.0);
+        assert_eq!(applied["rule"]["set_by_uid"], OWNER);
+        let boosted = engine.pace_capacity_at(None, PACE_NOW).unwrap();
+        assert_eq!(order(&boosted), ["claude", "opencode-go"]);
+        assert_eq!(boosted["priority_revision"], 1);
+        let opus = &boosted["providers"][0]["models"][0];
+        assert_eq!(opus["effective_multiplier"], 3.0);
+        assert_eq!(opus["effective_score"], 1.967);
+        assert_eq!(opus["priority_expires_at"], PACE_NOW + 86_400.0);
+
+        let reset = PACE_NOW + 100.0 * 3600.0;
+        let list = engine.priority_list_at(Some(OWNER), PACE_NOW).unwrap();
+        assert_eq!(
+            list["providers"],
+            json!([{"provider":"claude","until_reset_at":PACE_NOW + 9.0 * 3600.0},
+                {"provider":"opencode-go","until_reset_at":reset}])
+        );
+        let excluded = engine
+            .priority_change_at(
+                change(
+                    "opencode-go",
+                    Some((None, Some(true), "until_reset")),
+                    1,
+                    ID2,
+                ),
+                Some(OWNER),
+                PACE_NOW,
+            )
+            .unwrap();
+        assert_eq!(excluded["rule"]["expires_at"], reset);
+        assert_eq!(excluded["rule"]["multiplier"], Value::Null);
+        let capacity = engine.pace_capacity_at(None, PACE_NOW).unwrap();
+        assert_eq!(order(&capacity), ["claude", "opencode-go"]);
+        let kimi = &capacity["providers"][1];
+        assert_eq!(kimi["eligibility"], "blocked");
+        assert_eq!(kimi["score"], Value::Null);
+        assert_eq!(kimi["models"][0]["reason_code"], "owner_excluded");
+        assert_eq!(kimi["models"][0]["priority_expires_at"], reset);
+        // The binding decisions of the pace snapshot carry the same rule.
+        let snapshot = engine.pace_snapshot_at(&[], None, PACE_NOW).unwrap();
+        assert_eq!(snapshot["priority_revision"], 2);
+        assert_eq!(pace_binding_of(&snapshot, "kimi")["eligibility"], "blocked");
+        assert_eq!(
+            pace_binding_of(&snapshot, "sonnet")["effective_multiplier"],
+            3.0
+        );
+        let hook = pace_view::hook_block(capacity, 2500).unwrap().unwrap();
+        assert!(
+            hook.text
+                .contains("claude · opus/sonnet 1.967 ×3 owner conserve 7d"),
+            "{}",
+            hook.text
+        );
+        assert!(
+            hook.text
+                .contains("opencode-go · excluded by owner burn 7d")
+        );
+        let unruled_hook = pace_view::hook_block(before, 2500).unwrap().unwrap();
+        assert_ne!(hook.digest, unruled_hook.digest);
+
+        // `forever` has no expiry; the day rule expires a day later.
+        engine
+            .priority_change_at(
+                change("opencode-go", Some((Some(0.5), None, "forever")), 2, ID3),
+                Some(OWNER),
+                PACE_NOW,
+            )
+            .unwrap();
+        let later = PACE_NOW + 86_400.0;
+        let list = engine.priority_list_at(Some(OWNER), later).unwrap();
+        let status: Vec<(&str, &str)> = list["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|rule| {
+                (
+                    rule["provider"].as_str().unwrap(),
+                    rule["status"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(status, [("claude", "expired"), ("opencode-go", "active")]);
+        assert_eq!(list["rules"][1]["expires_at"], Value::Null);
+        let expired = engine.pace_capacity_at(None, later).unwrap();
+        let claude = expired["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|provider| provider["provider"] == "claude")
+            .unwrap();
+        assert_eq!(claude["models"][0]["effective_multiplier"], 1.0);
+        assert_eq!(claude["models"][0]["priority_expires_at"], Value::Null);
+        let audit = engine.priority_audit_at(None, None, later).unwrap();
+        let expired: Vec<bool> = audit["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["expired"].as_bool().unwrap())
+            .collect();
+        assert_eq!(expired, [false, false, true]);
+        // Stale evidence gives no reset to capture.
+        assert_eq!(
+            engine.priority_change_at(
+                change("claude", Some((Some(2.0), None, "until_reset")), 3, ID4),
+                Some(OWNER),
+                later,
+            ),
+            Err("reset_unavailable")
+        );
+    }
+
+    /// Compare-and-set, idempotent replay, clear and the paginated audit.
+    #[test]
+    fn priority_writes_are_compare_and_set_idempotent_and_audited() {
+        let (_root, engine) = priority_engine("[1000, 1001]");
+        let set = change("claude", Some((Some(2.0), None, "forever")), 0, ID1);
+        let first = engine
+            .priority_change_at(set.clone(), Some(OWNER), PACE_NOW)
+            .unwrap();
+        // A stale revision is refused with the current one and is not recorded.
+        let stale = engine
+            .priority_change_at(
+                change("claude", Some((Some(1.5), None, "day")), 0, ID2),
+                Some(OWNER),
+                PACE_NOW,
+            )
+            .unwrap();
+        assert_eq!(stale["status"], "conflict");
+        assert_eq!(stale["priority_revision"], 1);
+        assert_eq!(stale["expected_revision"], 0);
+        assert_eq!(stale["rule"], first["rule"]);
+        // The same id, actor and payload replays the original result, even when stale.
+        let replay = engine
+            .priority_change_at(set.clone(), Some(OWNER), PACE_NOW + 10.0)
+            .unwrap();
+        let mut expected = first.clone();
+        expected["replayed"] = json!(true);
+        assert_eq!(replay, expected);
+        // Another payload or actor for the id conflicts.
+        assert_eq!(
+            engine.priority_change_at(
+                change("claude", Some((Some(2.5), None, "forever")), 0, ID1),
+                Some(OWNER),
+                PACE_NOW
+            ),
+            Err("request_conflict")
+        );
+        assert_eq!(
+            engine.priority_change_at(set, Some(OWNER + 1), PACE_NOW),
+            Err("request_conflict")
+        );
+        let cleared = engine
+            .priority_change_at(change("claude", None, 1, ID2), Some(OWNER + 1), PACE_NOW)
+            .unwrap();
+        assert_eq!(cleared["status"], "applied");
+        assert_eq!(cleared["priority_revision"], 2);
+        assert_eq!(cleared["rule"], Value::Null);
+        assert_eq!(cleared["previous"], first["rule"]);
+        let capacity = engine.pace_capacity_at(None, PACE_NOW).unwrap();
+        assert_eq!(capacity["priority_revision"], 2);
+        assert_eq!(order(&capacity), ["opencode-go", "claude"]);
+        engine
+            .priority_change_at(
+                change("opencode-go", Some((Some(1.5), None, "day")), 2, ID3),
+                Some(OWNER),
+                PACE_NOW + 20.0,
+            )
+            .unwrap();
+
+        let page = engine.priority_audit_at(Some(2), None, PACE_NOW).unwrap();
+        assert_eq!(page["priority_revision"], 3);
+        let entries = page["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["revision"], 3);
+        assert_eq!(entries[0]["action"], "set");
+        assert_eq!(entries[0]["provider"], "opencode-go");
+        assert_eq!(entries[0]["at"], PACE_NOW + 20.0);
+        assert_eq!(entries[0]["new"]["reason"], Value::Null);
+        assert_eq!(entries[1]["action"], "clear");
+        assert_eq!(entries[1]["actor_uid"], OWNER + 1);
+        assert_eq!(entries[1]["old"]["multiplier"], 2.0);
+        assert_eq!(entries[1]["new"], Value::Null);
+        assert_eq!(entries[1]["request_id"], ID2);
+        let before = page["next_before"].as_i64().unwrap();
+        let rest = engine
+            .priority_audit_at(Some(2), Some(before), PACE_NOW)
+            .unwrap();
+        let entries = rest["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["revision"], 1);
+        assert_eq!(entries[0]["actor_uid"], OWNER);
+        assert_eq!(rest["next_before"], Value::Null);
+        assert_eq!(
+            engine.priority_audit_at(Some(201), None, PACE_NOW),
+            Err("invalid_request")
+        );
+    }
+
     #[test]
     fn snapshot_v2_fixture() {
         let root = tempfile::tempdir().unwrap();
@@ -1942,6 +2449,43 @@ source = "fixture-source"
     }
 }
 
+/// Builds a validated priority write from a `priority_set` or `priority_clear` request.
+fn priority_change(request: &crate::ipc::Request) -> Result<priority::Change, &'static str> {
+    let (Some(provider), Some(request_id), Some(expected_revision)) = (
+        request.provider.as_ref(),
+        request.request_id.as_ref(),
+        request.expected_revision,
+    ) else {
+        return Err("invalid_request");
+    };
+    if !redeem::valid_request_id(request_id) {
+        return Err("invalid_request");
+    }
+    let set = match request.method.as_str() {
+        "priority_set" => Some(priority::set_rule(
+            request.multiplier,
+            request.excluded,
+            request.expiry.as_deref(),
+            request.reason.as_deref(),
+        )?),
+        _ => None,
+    };
+    Ok(priority::Change {
+        provider: provider.clone(),
+        set,
+        expected_revision,
+        request_id: request_id.clone(),
+    })
+}
+
+/// Maps a priority store refusal to its public protocol code.
+fn priority_error(error: PriorityError) -> &'static str {
+    match error {
+        PriorityError::Conflict => "request_conflict",
+        PriorityError::Store => "storage_error",
+    }
+}
+
 /// Maps a redemption store refusal to its public protocol code.
 fn redeem_error(error: RedeemError) -> &'static str {
     match error {
@@ -2023,6 +2567,10 @@ pub(crate) async fn serve(
                         .outcome
                         .ok_or("invalid_request")
                         .and_then(|outcome| api_engine.redeem_report(outcome)),
+                    "priority_list" => api_engine.priority_list(request.peer_uid),
+                    "priority_audit" => api_engine.priority_audit(request.limit, request.before),
+                    "priority_set" | "priority_clear" => priority_change(&request)
+                        .and_then(|change| api_engine.priority_change(change, request.peer_uid)),
                     _ => Err("unsupported_method"),
                 };
                 match result {
@@ -2820,7 +3368,8 @@ impl Engine {
         at: f64,
     ) -> Result<Value, &'static str> {
         let settings = self.settings.lock().map_err(|_| "internal_error")?;
-        let collected = self.collect_locked(&settings, accounts, model_filter, at)?;
+        let mut collected = self.collect_locked(&settings, accounts, model_filter, at)?;
+        collected.apply_priority(at);
         let paces: Vec<&PaceAccountView> = collected.views.iter().map(|view| &view.pace).collect();
         let capacity = pace_view::rank(
             &settings.config,
@@ -2847,7 +3396,8 @@ impl Engine {
     /// Builds the pace capacity order at one explicit evaluation clock.
     fn pace_capacity_at(&self, model_filter: Option<&str>, at: f64) -> Result<Value, &'static str> {
         let settings = self.settings.lock().map_err(|_| "internal_error")?;
-        let collected = self.collect_locked(&settings, &[], model_filter, at)?;
+        let mut collected = self.collect_locked(&settings, &[], model_filter, at)?;
+        collected.apply_priority(at);
         let paces: Vec<&PaceAccountView> = collected.views.iter().map(|view| &view.pace).collect();
         let capacity = pace_view::rank(
             &settings.config,
@@ -2918,6 +3468,7 @@ impl Engine {
             .map(|source| json!({"account":source.account,"provider":source.provider,"reason":"limits_source_none"}))
             .collect();
         let store = self.store.lock().map_err(|_| "internal_error")?;
+        let (priority_revision, rules) = store.priority_rules().map_err(|_| "storage_error")?;
         let mut views = Vec::with_capacity(requested.len());
         let mut revision = None;
         let mut model_count = 0usize;
@@ -2984,6 +3535,8 @@ impl Engine {
             coverage,
             unobserved,
             last_round,
+            priority_revision,
+            rules,
         })
     }
 }
@@ -2995,9 +3548,27 @@ struct Collected {
     coverage: &'static str,
     unobserved: Vec<Value>,
     last_round: Option<RoundReport>,
+    /// Priority revision read with the views.
+    priority_revision: u64,
+    /// Every stored owner rule, expired ones included.
+    rules: Vec<priority::Rule>,
 }
 
 impl Collected {
+    /// Applies the owner rules active at `at` to every binding decision.
+    fn apply_priority(&mut self, at: f64) {
+        for view in &mut self.views {
+            for binding in &mut view.pace.bindings {
+                let rule = self
+                    .rules
+                    .iter()
+                    .find(|rule| rule.provider == binding.provider)
+                    .and_then(|rule| rule.effective(at));
+                pace::apply_priority(&mut binding.decision, rule.as_ref());
+            }
+        }
+    }
+
     /// Producer facts of a pace result built from these views.
     fn meta(&self, engine: &Engine, settings: &Settings, at: f64) -> pace_view::Meta {
         pace_view::Meta {
@@ -3006,6 +3577,13 @@ impl Collected {
             config_revision: settings.revision.clone(),
             evaluated_at: at,
             coverage: self.coverage.to_owned(),
+            priority_revision: self.priority_revision,
+            priority_expires_at: self
+                .rules
+                .iter()
+                .filter(|rule| rule.active(at))
+                .filter_map(|rule| rule.expires_at)
+                .min_by(f64::total_cmp),
         }
     }
 }

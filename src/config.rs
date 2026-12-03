@@ -54,6 +54,20 @@ pub struct QuotaConfig {
     /// An absent entry ranks with multiplier one and unordered accounts.
     #[serde(default)]
     pub providers: BTreeMap<String, ProviderRanking>,
+    /// Owner priority controls; writes are refused while no writer is listed.
+    #[serde(default)]
+    pub priority: PriorityConfig,
+}
+
+/// Grants for the owner priority write methods `priority_set` and `priority_clear`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PriorityConfig {
+    /// Peer UIDs allowed to change priority rules; empty by default. The service
+    /// UID is not implied. A listed UID must also be able to connect (service UID
+    /// or `serve --allow-uid`). At most 64 entries.
+    #[serde(default)]
+    pub writer_uids: Vec<u32>,
 }
 
 /// Provider-level capacity ranking policy, migrated from agent-run's provider table.
@@ -283,6 +297,7 @@ impl QuotaConfig {
         if !(1..=86_400).contains(&self.interval_seconds)
             || !(1..=1_000_000).contains(&self.sample_retention)
             || self.sources.len() > MAX_SOURCES
+            || self.priority.writer_uids.len() > 64
         {
             return Err("config_bounds_invalid".into());
         }

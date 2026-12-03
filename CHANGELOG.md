@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.4.6
+
+### Added
+
+- Owner priority per provider: protocol-v1 methods `priority_list`,
+  `priority_set`, `priority_clear` and paginated `priority_audit`, plus
+  `agent-quota priority list|set|clear|audit`. A rule is a factor in 0.5–3.0 or
+  an exclusion, with `until_reset` (the captured binding-window reset), `day` or
+  `forever` expiry and an optional reason. Writes need a peer UID in the new
+  `[priority] writer_uids` (default none). They use compare-and-set on
+  `priority_revision` and an idempotent `request_id`, and append an audit entry
+  in the same transaction. Rules live in additive tables of the existing
+  database (schema version unchanged).
+- Pace reads apply active rules at evaluation time: `effective_multiplier`,
+  `effective_score = base_score × multiplier`, `blocked`/`owner_excluded` for
+  an exclusion, `priority_expires_at`, `priority_revision`, and `reevaluate_at`
+  bounded by the next expiry. The hook re-emits on a change or expiry and marks
+  `×N owner` or `excluded by owner`. Pace schema 1 and policy 1 are unchanged.
+  The legacy `capacity` order and its configured multipliers are unaffected.
+
 ## 0.4.5
 
 - The Claude owner reserve is opt-in per source (`owner_reserve = true`), off by default: agents use a separate subscription from the owner.

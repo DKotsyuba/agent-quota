@@ -3,8 +3,8 @@
 //!
 //! The pace order is quota-only and independent of the legacy capacity order:
 //! source/provider weights and paid/reset credits keep their meaning on legacy
-//! reads and do not change pace scores. Until owner controls exist every
-//! effective multiplier is 1 and `priority_revision` is 0.
+//! reads and do not change pace scores. Active owner priority rules set the
+//! effective multiplier or exclude a provider's bindings.
 
 use crate::{
     capacity::{self, HookBlock},
@@ -226,6 +226,10 @@ pub(crate) struct Meta {
     pub config_revision: String,
     pub evaluated_at: f64,
     pub coverage: String,
+    /// Revision of the owner priority rules read with the views.
+    pub priority_revision: u64,
+    /// Earliest expiry of an active owner rule.
+    pub priority_expires_at: Option<f64>,
 }
 
 /// Earliest time the pace order may change: evidence expiry, state crossings or the refresh cap.
@@ -394,9 +398,17 @@ pub(crate) fn rank(
         source_epoch: meta.source_epoch,
         revision: meta.revision,
         config_revision: meta.config_revision,
-        priority_revision: 0,
+        priority_revision: meta.priority_revision,
         evaluated_at: meta.evaluated_at,
-        reevaluate_at: reevaluate_at(accounts.iter().copied(), meta.evaluated_at),
+        // An active rule's expiry changes the order without a new observation.
+        reevaluate_at: meta
+            .priority_expires_at
+            .filter(|expiry| expiry.is_finite())
+            .into_iter()
+            .fold(
+                reevaluate_at(accounts.iter().copied(), meta.evaluated_at),
+                |earliest, expiry| earliest.min(expiry.max(meta.evaluated_at)),
+            ),
         coverage: PaceCoverage {
             state: meta.coverage,
             incomplete,
@@ -560,6 +572,13 @@ fn fragment(model: &PaceModel, at: f64) -> String {
         }
         (eligibility, state) => {
             let prefix = match (eligibility, model.effective_score) {
+                _ if model.reason_code == "owner_excluded" => "excluded by owner".to_owned(),
+                (Eligibility::Eligible, Some(score)) if model.effective_multiplier != 1.0 => {
+                    format!(
+                        "{score:.3} ×{} owner",
+                        crate::priority::factor(model.effective_multiplier)
+                    )
+                }
                 (Eligibility::Eligible, Some(score)) => format!("{score:.3}"),
                 _ => format!("blocked ({})", name(&model.reason_code).replace('_', " ")),
             };
@@ -873,6 +892,8 @@ mod tests {
             config_revision: "config".into(),
             evaluated_at: NOW,
             coverage: coverage.into(),
+            priority_revision: 0,
+            priority_expires_at: None,
         }
     }
 
