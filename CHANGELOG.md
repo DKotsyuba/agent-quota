@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.4.7
+
+### Changed
+
+- A shorter window may burn only if every longer window burns. A `burn` window
+  binds only when each governing window with a strictly longer period is also
+  `burn`; equal periods never block each other and an unknown period counts as
+  longer. Otherwise the steady window with the earliest reset binds with its
+  own state and score, so a full 5h window no longer outranks a steady week.
+  Exhausted, unknown and conserve still bind first, and the highest burn score
+  binds when every longer window burns. Hysteresis, exclusions and owner
+  priority are unchanged; a factor now multiplies the steady score 1.0.
+- `pace_snapshot` bindings add the optional `suppressed_burn_window`: the exact
+  window reference of the burn window with the highest score that a steady
+  binding window holds, or null. It is informational. Pace schema 1 and policy
+  1 are unchanged, so existing Run and Hub readers keep working.
+- A priority rule with `until_reset` set while a shorter window's burn is held
+  lasts until the binding (longer) window's reset.
+
 ## 0.4.6
 
 ### Added

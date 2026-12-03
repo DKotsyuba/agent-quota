@@ -307,8 +307,18 @@ expires or a threshold can be crossed without a new observation.
 
 Each binding (provider, account, offered and native model) is evaluated over
 all its governing windows, shared and model-scoped. Exhausted binds first,
-then unknown, then conserve (lowest score); otherwise the highest burn score,
-or steady. Ties use the earliest reset, then the exact window key. Accounts of
+then unknown, then conserve (lowest score). A shorter window may burn only if
+every longer window burns: a `burn` window binds only when each governing
+window with a strictly longer `period_seconds` is also `burn`. Equal periods,
+such as a shared and a model-scoped 7d window, never block each other, and an
+unknown period counts as longer. When no burn window may bind, the steady
+window with the earliest reset binds and its state, reason and score apply, so
+a full 5h window does not outrank a steady week. Otherwise the highest burn
+score binds, or steady. Ties use the earliest reset, then the exact window
+key. The binding rule reads the hysteresis anchors and never writes them. An
+[owner priority](#owner-priority) factor multiplies the binding window's score
+and remains the explicit way to use a binding whose shorter-window burn is
+held. Accounts of
 a Claude provider subscription
 carry `reserve`: the fresh shared `seven_day` counter (`weekly_all`) must exceed
 10%. At or below it every Claude binding of that account is `blocked` with
@@ -345,10 +355,17 @@ window `state_until` or active rule expiry, capped at 300 seconds after
 `observed_at`, `valid_until`, `reset_at`, `last_remaining_percent`, `latched`,
 and the metrics above with `pace_state` and `reason_code`. Its `bindings` give
 `provider`, `model`, `native_model`, `governing_windows`, `binding_window`,
-`pace_state`, `eligibility`, `reason_code`, `base_score`,
-`effective_multiplier`, `effective_score`, `valid_until`, `reserve`,
-`priority_expires_at`, `evidence` and `newest_observed_at`. `capacity` is the
-account-free projection below over the same accounts.
+`suppressed_burn_window`, `pace_state`, `eligibility`, `reason_code`,
+`base_score`, `effective_multiplier`, `effective_score`, `valid_until`,
+`reserve`, `priority_expires_at`, `evidence` and `newest_observed_at`.
+`binding_window` is the exact `{lane, source, window}` reference of the window
+that decided the state. `suppressed_burn_window` is the same kind of reference
+for the burn window with the highest `base_score` among those the steady
+binding window holds, or null when a burn window binds or none burns. It is
+informational: the held window keeps its own `windows` row and hysteresis and
+does not contribute to the binding's state or score. It was added in 0.4.7
+within schema 1, so consumers must accept its absence and may ignore it.
+`capacity` is the account-free projection below over the same accounts.
 
 `pace_capacity` reads every configured account and returns the producer fields,
 `coverage` (`state`, `incomplete`) and `providers`:
@@ -419,7 +436,9 @@ configured `priority_multiplier` weights are unaffected.
 **Expiry.** The service stores the concrete end time when it commits a set:
 `day` is 24 h after commit. `forever` has a null `expires_at` and lasts until
 replaced or cleared. `until_reset` captures the reset of the provider's binding
-window. It uses the first model, in the provider's pace order without owner
+window. While that window holds a shorter window's burn, it is the longer
+window's reset, so such a rule lasts until the longer window resets. It uses
+the first model, in the provider's pace order without owner
 rules, with fresh pace evidence and a future binding-window reset. That is the
 `until_reset_at` reported by `priority_list`. Without one the set fails with
 `reset_unavailable`; use `day` or `forever`. A rule stops applying when

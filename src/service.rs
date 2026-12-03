@@ -1977,6 +1977,81 @@ instance = "fixture-instance"
         assert!(fresh["reevaluate_at"].as_f64().unwrap() <= next + pace::REFRESH_CAP_SECONDS);
     }
 
+    /// A shorter window's burn is held behind a longer steady window: the week
+    /// binds with 1.0 and the snapshot names the held burn until the week burns too.
+    #[test]
+    fn pace_reads_hold_a_shorter_burn_behind_a_longer_steady_window() {
+        let (_root, engine) = pace_engine();
+        const ALL: &[&str] = &["opus", "sonnet", "fable"];
+        // 5h full with 3.5h left burns at ratio 1.43; the week at 98% is steady.
+        let held = [
+            (
+                "primary",
+                "five_hour",
+                ALL,
+                100.0,
+                Some(PACE_NOW + 3.5 * 3600.0),
+            ),
+            (
+                "secondary",
+                "seven_day",
+                ALL,
+                98.0,
+                Some(PACE_NOW + 150.0 * 3600.0),
+            ),
+        ];
+        pace_record(&engine, "claude-acct", &held, json!({}), PACE_NOW);
+        let snapshot = engine
+            .pace_snapshot_at(&["claude-acct".into()], None, PACE_NOW)
+            .unwrap();
+        let windows = snapshot["accounts"][0]["windows"].as_array().unwrap();
+        let five = windows
+            .iter()
+            .find(|window| window["lane"] == "primary")
+            .unwrap();
+        assert_eq!(
+            (five["pace_state"].clone(), five["reason_code"].clone()),
+            (json!("burn"), json!("surplus_before_reset"))
+        );
+        let opus = pace_binding_of(&snapshot, "opus");
+        assert_eq!(opus["pace_state"], "steady");
+        assert_eq!(opus["reason_code"], "on_pace");
+        assert_eq!(opus["base_score"], 1.0);
+        assert_eq!(opus["effective_score"], 1.0);
+        assert_eq!(opus["binding_window"]["window"], "seven_day");
+        assert_eq!(
+            opus["suppressed_burn_window"],
+            json!({"lane": "primary", "source": "fixture-source", "window": "five_hour"})
+        );
+        let capacity = engine.pace_capacity_at(None, PACE_NOW).unwrap();
+        assert_eq!(capacity["providers"][0]["provider"], "claude");
+        assert_eq!(capacity["providers"][0]["score"], 1.0);
+        assert_eq!(capacity["providers"][0]["pace_state"], "steady");
+        assert_eq!(
+            capacity["providers"][0]["models"][0]["binding_window"]["window"],
+            "seven_day"
+        );
+        // A burning week releases the 5h burn; the higher burn score, the week's, binds.
+        let released = [
+            held[0],
+            (
+                "secondary",
+                "seven_day",
+                ALL,
+                70.0,
+                Some(PACE_NOW + 72.0 * 3600.0),
+            ),
+        ];
+        pace_record(&engine, "claude-acct", &released, json!({}), PACE_NOW);
+        let snapshot = engine
+            .pace_snapshot_at(&["claude-acct".into()], None, PACE_NOW)
+            .unwrap();
+        let opus = pace_binding_of(&snapshot, "opus");
+        assert_eq!(opus["pace_state"], "burn");
+        assert_eq!(opus["binding_window"]["window"], "seven_day");
+        assert_eq!(opus["suppressed_burn_window"], Value::Null);
+    }
+
     const OWNER: u32 = 1000;
 
     /// Pace engine with an OpenCode Go weekly burn above a conserving Claude account.
@@ -2893,8 +2968,10 @@ fn pace_binding(
             .collect();
         pace::owner_reserve(&weekly)
     });
-    let (decision, binding) = pace::decide(&governing, reserve);
-    let binding_index = binding.map(|binding| index[binding]);
+    let (decision, selection) = pace::decide(&governing, reserve);
+    let reference =
+        |selected: Option<usize>| selected.map(|selected| windows[index[selected]].reference());
+    let binding_index = selection.binding.map(|binding| index[binding]);
     let evidence = match (decision.pace_state, newest_observed_at) {
         (pace::PaceState::Unknown, Some(_)) => "stale",
         (pace::PaceState::Unknown, None) => "missing",
@@ -2908,7 +2985,8 @@ fn pace_binding(
             .iter()
             .map(|index| windows[*index].reference())
             .collect(),
-        binding_window: binding_index.map(|index| windows[index].reference()),
+        binding_window: reference(selection.binding),
+        suppressed_burn_window: reference(selection.suppressed_burn),
         decision,
         evidence,
         newest_observed_at,
