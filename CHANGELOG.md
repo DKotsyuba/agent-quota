@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.4.8
+
+### Changed
+
+- Only weekly and longer windows can burn. A window shorter than 7 days, such
+  as `five_hour` or a Codex `min<N>` window below 10080 minutes, is never
+  `burn`: burning it every cycle would exhaust the weekly allowance. Its surplus
+  stays `steady` (`on_pace`) and a stored `burn` anchor no longer holds on it.
+  `exhausted`, `unknown` and `conserve` are unchanged for short windows.
+- Burn comes from the longest governing window: a 7d window with a large
+  surplus binds as `burn` when no monthly window governs, and a monthly window
+  close to its reset with a large surplus is `burn` above a steady week. The
+  0.4.7 rule is unchanged: a burn binds only when every longer governing window
+  burns, and equal periods never block each other.
+- Priority always comes from the larger window: when no burn may bind, the
+  longest steady window binds, where 0.4.7 took the steady window with the
+  earliest reset. The week decides a steady 5h and 7d binding, and an
+  `until_reset` priority rule set on it lasts to the weekly reset, not to the
+  5h one. A window with an unknown period counts as the longest; the earliest
+  reset and the exact window key only break ties between equal periods.
+- `suppressed_burn_window` now names only a weekly burn held by a longer steady
+  window, typically a monthly one; it is null for bindings governed by short and
+  weekly windows alone. Pace schema 1 and policy 1 are unchanged.
+
 ## 0.4.7
 
 ### Changed
