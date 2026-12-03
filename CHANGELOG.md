@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.9
+
+### Added
+
+- Per-source `observe_only = true` (default `false`) for a subscription the
+  owner wants to watch without offering it to agents. It is collected and
+  published like any source, with `observe_only: true` on the account in
+  `snapshot` and `pace_snapshot` (omitted otherwise), and is absent from
+  `capacity`, `pace_capacity` and the hook. It is not a priority target
+  (`unknown_provider` from `priority_set`, omitted by `priority_list`) and
+  gets no owner reserve. With a provider name shared with normal sources,
+  only the normal accounts decide that provider's order.
+
 ## 0.4.8
 
 ### Changed

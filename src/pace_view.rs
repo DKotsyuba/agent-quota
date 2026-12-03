@@ -100,8 +100,16 @@ pub(crate) struct BindingView {
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct PaceAccountView {
     pub account: String,
+    /// True when every source of the account is `observe_only`; omitted otherwise.
+    #[serde(skip_serializing_if = "is_false")]
+    pub observe_only: bool,
     pub windows: Vec<PaceWindowView>,
     pub bindings: Vec<BindingView>,
+}
+
+/// Whether a boolean is false, to omit default flags from the wire.
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Account-free summary of one governing window.
@@ -868,6 +876,7 @@ mod tests {
             .collect();
         PaceAccountView {
             account: id.into(),
+            observe_only: false,
             windows,
             bindings,
         }
