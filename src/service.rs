@@ -1977,20 +1977,23 @@ instance = "fixture-instance"
         assert!(fresh["reevaluate_at"].as_f64().unwrap() <= next + pace::REFRESH_CAP_SECONDS);
     }
 
-    /// A shorter window's burn is held behind a longer steady window: the week
-    /// binds with 1.0 and the snapshot names the held burn until the week burns too.
+    /// A 5h window with surplus never burns: it stays steady and so does its
+    /// provider. A weekly burn is held behind a steady monthly window, which
+    /// binds with 1.0 while the snapshot names the held burn until the month
+    /// burns too.
     #[test]
     fn pace_reads_hold_a_shorter_burn_behind_a_longer_steady_window() {
         let (_root, engine) = pace_engine();
         const ALL: &[&str] = &["opus", "sonnet", "fable"];
-        // 5h full with 3.5h left burns at ratio 1.43; the week at 98% is steady.
-        let held = [
+        // A full 5h window with 1h left has ratio 5 and surplus 80 pp, yet stays
+        // steady; the week at 98% with 150h left is steady too.
+        let steady = [
             (
                 "primary",
                 "five_hour",
                 ALL,
                 100.0,
-                Some(PACE_NOW + 3.5 * 3600.0),
+                Some(PACE_NOW + 1.0 * 3600.0),
             ),
             (
                 "secondary",
@@ -2000,7 +2003,7 @@ instance = "fixture-instance"
                 Some(PACE_NOW + 150.0 * 3600.0),
             ),
         ];
-        pace_record(&engine, "claude-acct", &held, json!({}), PACE_NOW);
+        pace_record(&engine, "claude-acct", &steady, json!({}), PACE_NOW);
         let snapshot = engine
             .pace_snapshot_at(&["claude-acct".into()], None, PACE_NOW)
             .unwrap();
@@ -2011,45 +2014,90 @@ instance = "fixture-instance"
             .unwrap();
         assert_eq!(
             (five["pace_state"].clone(), five["reason_code"].clone()),
-            (json!("burn"), json!("surplus_before_reset"))
+            (json!("steady"), json!("on_pace"))
         );
+        assert!((five["surplus_pp"].as_f64().unwrap() - 80.0).abs() < 1e-6);
         let opus = pace_binding_of(&snapshot, "opus");
         assert_eq!(opus["pace_state"], "steady");
         assert_eq!(opus["reason_code"], "on_pace");
         assert_eq!(opus["base_score"], 1.0);
         assert_eq!(opus["effective_score"], 1.0);
-        assert_eq!(opus["binding_window"]["window"], "seven_day");
-        assert_eq!(
-            opus["suppressed_burn_window"],
-            json!({"lane": "primary", "source": "fixture-source", "window": "five_hour"})
-        );
+        assert_eq!(opus["binding_window"]["window"], "five_hour");
+        assert_eq!(opus["suppressed_burn_window"], Value::Null);
         let capacity = engine.pace_capacity_at(None, PACE_NOW).unwrap();
         assert_eq!(capacity["providers"][0]["provider"], "claude");
         assert_eq!(capacity["providers"][0]["score"], 1.0);
         assert_eq!(capacity["providers"][0]["pace_state"], "steady");
         assert_eq!(
             capacity["providers"][0]["models"][0]["binding_window"]["window"],
-            "seven_day"
+            "five_hour"
         );
-        // A burning week releases the 5h burn; the higher burn score, the week's, binds.
+
+        // OpenCode Go: a full 7d window with 84h left burns; the month at 60%
+        // with 360h left is steady and holds the weekly burn.
+        const KIMI: &[&str] = &["kimi"];
+        let held = [
+            (
+                "primary",
+                "seven_day",
+                KIMI,
+                100.0,
+                Some(PACE_NOW + 84.0 * 3600.0),
+            ),
+            (
+                "primary",
+                "monthly",
+                KIMI,
+                60.0,
+                Some(PACE_NOW + 360.0 * 3600.0),
+            ),
+        ];
+        pace_record(&engine, "oc-acct", &held, json!({}), PACE_NOW);
+        let snapshot = engine
+            .pace_snapshot_at(&["oc-acct".into()], None, PACE_NOW)
+            .unwrap();
+        let kimi = pace_binding_of(&snapshot, "kimi");
+        assert_eq!(kimi["pace_state"], "steady");
+        assert_eq!(kimi["reason_code"], "on_pace");
+        assert_eq!(kimi["base_score"], 1.0);
+        assert_eq!(kimi["effective_score"], 1.0);
+        assert_eq!(kimi["binding_window"]["window"], "monthly");
+        assert_eq!(
+            kimi["suppressed_burn_window"],
+            json!({"lane": "primary", "source": "fixture-source", "window": "seven_day"})
+        );
+        let capacity = engine.pace_capacity_at(None, PACE_NOW).unwrap();
+        let opencode = capacity["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|provider| provider["provider"] == "opencode-go")
+            .unwrap();
+        assert_eq!(opencode["pace_state"], "steady");
+        assert_eq!(opencode["score"], 1.0);
+        assert_eq!(opencode["models"][0]["binding_window"]["window"], "monthly");
+        // A burning month releases the weekly burn; the higher burn score, the
+        // week's (1.5 over 1.45), binds.
         let released = [
             held[0],
             (
-                "secondary",
-                "seven_day",
-                ALL,
-                70.0,
-                Some(PACE_NOW + 72.0 * 3600.0),
+                "primary",
+                "monthly",
+                KIMI,
+                95.0,
+                Some(PACE_NOW + 360.0 * 3600.0),
             ),
         ];
-        pace_record(&engine, "claude-acct", &released, json!({}), PACE_NOW);
+        pace_record(&engine, "oc-acct", &released, json!({}), PACE_NOW);
         let snapshot = engine
-            .pace_snapshot_at(&["claude-acct".into()], None, PACE_NOW)
+            .pace_snapshot_at(&["oc-acct".into()], None, PACE_NOW)
             .unwrap();
-        let opus = pace_binding_of(&snapshot, "opus");
-        assert_eq!(opus["pace_state"], "burn");
-        assert_eq!(opus["binding_window"]["window"], "seven_day");
-        assert_eq!(opus["suppressed_burn_window"], Value::Null);
+        let kimi = pace_binding_of(&snapshot, "kimi");
+        assert_eq!(kimi["pace_state"], "burn");
+        assert_eq!(kimi["reason_code"], "surplus_before_reset");
+        assert_eq!(kimi["base_score"], 1.5);
+        assert_eq!(kimi["binding_window"]["window"], "seven_day");
+        assert_eq!(kimi["suppressed_burn_window"], Value::Null);
     }
 
     const OWNER: u32 = 1000;

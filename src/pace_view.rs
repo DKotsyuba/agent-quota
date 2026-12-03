@@ -1226,42 +1226,37 @@ mod tests {
         assert_eq!(approx(10.0), "~1m");
     }
 
-    /// Owner case 10: with the 5h burn held by a steady week, the capacity order
-    /// and the hook line use the week and its steady score, and the snapshot
-    /// binding names the held burn.
+    /// Owner case 10: with the weekly burn held by a steady month, the capacity
+    /// order and the hook line use the month and its steady score, and the
+    /// snapshot binding names the held burn.
     #[test]
-    fn hook_and_order_show_the_week_holding_the_five_hour_burn() {
+    fn hook_and_order_show_the_month_holding_the_weekly_burn() {
         let (config, accounts) = situation();
-        let mut burn = window("primary", "five_hour", 100.0, 4.0, None);
-        burn.pace = pace::evaluate(
-            &WindowInput {
-                window: "five_hour",
-                remaining_percent: Some(100.0),
-                reset_at: burn.reset_at,
-                observed_at: burn.observed_at,
-                valid_until: burn.valid_until,
-                prior: Some(PaceState::Burn),
-                ..Default::default()
-            },
-            NOW,
-        );
-        assert_eq!(burn.pace.pace_state, PaceState::Burn);
+        // A full 7d window with 84h left burns (ratio 2); the 98% month is steady.
         let glm = account(
             "glm-acct",
             "glm",
             &["glm-5"],
-            vec![burn, window("primary", "seven_day", 98.0, 150.0, None)],
+            vec![
+                window("primary", "seven_day", 100.0, 84.0, None),
+                window("primary", "monthly", 98.0, 640.0, None),
+            ],
             false,
+        );
+        assert_eq!(
+            glm.windows[0].pace.pace_state,
+            PaceState::Burn,
+            "the held window keeps its own burn state"
         );
         let binding = &serde_json::to_value(&glm).unwrap()["bindings"][0];
         assert_eq!(binding["pace_state"], "steady");
         assert_eq!(binding["reason_code"], "on_pace");
         assert_eq!(binding["base_score"], 1.0);
         assert_eq!(binding["effective_score"], 1.0);
-        assert_eq!(binding["binding_window"]["window"], "seven_day");
+        assert_eq!(binding["binding_window"]["window"], "monthly");
         assert_eq!(
             binding["suppressed_burn_window"],
-            json!({"lane": "primary", "source": "fixture", "window": "five_hour"})
+            json!({"lane": "primary", "source": "fixture", "window": "seven_day"})
         );
         // A binding that is not held publishes null.
         let unheld = serde_json::to_value(&accounts[1]).unwrap();
@@ -1276,7 +1271,7 @@ mod tests {
         );
         assert_eq!(provider.pace_state, PaceState::Steady);
         let model = &provider.models[0];
-        assert_eq!(model.binding_window.as_ref().unwrap().window, "seven_day");
+        assert_eq!(model.binding_window.as_ref().unwrap().window, "monthly");
         assert_eq!(model.windows.len(), 2);
         let block = hook_block(
             serde_json::to_value(&view).unwrap(),
@@ -1288,7 +1283,7 @@ mod tests {
             block.text,
             concat!(
                 "Quota update · provider capacity order by pace (highest first, resets UTC, choose within tier).\n",
-                "glm · 1.000 steady 7d 98% · reset 08.12 18:00 (~6d 6h)"
+                "glm · 1.000 steady monthly 98% · reset 29.12 04:00 (~4w)"
             )
         );
     }

@@ -288,11 +288,19 @@ in this order:
 | `exhausted` | Active exhaustion latch (`exhaustion_latched`) or fresh 0% (`no_remaining`) | Follows the latch; after an elapsed reset, waits for fresh evidence |
 | `unknown` | Missing, stale, future-dated or unusable evidence, elapsed reset or missing reset with a positive balance below 99.5%, unknown period, unrepresentable metric | None; reason and last observation are kept |
 | `conserve` | Reliable negative projection (`projected_runout`) or ratio ≤ 0.75 (`behind_even_pace`) | Exits at ratio ≥ 0.90 with no negative reliable projection |
-| `burn` | Ratio ≥ 1.30 and surplus ≥ 5 pp, no negative reliable projection (`surplus_before_reset`) | Held while ratio > 1.15 and surplus ≥ 3 pp |
-| `steady` | Fresh balance ≥99.5% without a reset (`idle_window`), or other pace-computable windows (`on_pace`) | Entry thresholds |
+| `burn` | Windows of 7 days or longer only: ratio ≥ 1.30 and surplus ≥ 5 pp, no negative reliable projection (`surplus_before_reset`) | Held while ratio > 1.15 and surplus ≥ 3 pp |
+| `steady` | Fresh balance ≥99.5% without a reset (`idle_window`), every pace-computable window shorter than 7 days, or any other window near even use (`on_pace`) | Entry thresholds |
 
 An idle window has time share 1, even balance 100%, ratio raw remaining / 100,
 surplus raw remaining − 100 pp, score 1 and no reset projection.
+
+Only weekly and longer windows can burn: `seven_day`, `monthly` and a Codex
+`min<N>` window of at least 10080 minutes. A shorter window, such as
+`five_hour`, is never `burn`, because burning it every cycle would exhaust the
+weekly allowance. Its surplus is `steady` with `on_pace` at any ratio, and a
+stored `burn` anchor does not hold on it; `exhausted`, `unknown` and `conserve`
+apply to short windows unchanged. `pace_ratio` and `surplus_pp` are still
+published for every window (added in 0.4.8).
 
 The hysteresis anchor is the state recorded at ingest for the exact physical
 window, sample and reset cycle: ingest first advances the previous sample's
@@ -311,14 +319,19 @@ then unknown, then conserve (lowest score). A shorter window may burn only if
 every longer window burns: a `burn` window binds only when each governing
 window with a strictly longer `period_seconds` is also `burn`. Equal periods,
 such as a shared and a model-scoped 7d window, never block each other, and an
-unknown period counts as longer. When no burn window may bind, the steady
-window with the earliest reset binds and its state, reason and score apply, so
-a full 5h window does not outrank a steady week. Otherwise the highest burn
-score binds, or steady. Ties use the earliest reset, then the exact window
-key. The binding rule reads the hysteresis anchors and never writes them. An
+unknown period counts as longer. Burn therefore comes from the longest
+governing window: a burning 7d window binds when no monthly window governs the
+binding or the month burns too, and a monthly window close to its reset with a
+large surplus is `burn` above a steady week. When no burn window may bind, the
+steady window with the earliest reset binds and its state, reason and score
+apply, so a steady month holds a burning week, which the binding reports as
+`suppressed_burn_window`. A window shorter than 7 days never supplies burn, so
+a full 5h window is steady. Otherwise the highest burn score binds, or steady.
+Ties use the earliest reset, then the exact window key. The binding rule reads
+the hysteresis anchors and never writes them. An
 [owner priority](#owner-priority) factor multiplies the binding window's score
-and remains the explicit way to use a binding whose shorter-window burn is
-held. Accounts of
+and remains the explicit way to use a binding whose weekly burn is held by a
+longer steady window. Accounts of
 a Claude provider subscription
 carry `reserve`: the fresh shared `seven_day` counter (`weekly_all`) must exceed
 10%. At or below it every Claude binding of that account is `blocked` with
@@ -361,7 +374,10 @@ and the metrics above with `pace_state` and `reason_code`. Its `bindings` give
 `binding_window` is the exact `{lane, source, window}` reference of the window
 that decided the state. `suppressed_burn_window` is the same kind of reference
 for the burn window with the highest `base_score` among those the steady
-binding window holds, or null when a burn window binds or none burns. It is
+binding window holds, or null when a burn window binds or none burns. Since
+0.4.8 only weekly and longer windows burn, so it names a burning week held by
+a longer steady window, typically a monthly one, and is null for a binding
+governed by short and weekly windows alone. It is
 informational: the held window keeps its own `windows` row and hysteresis and
 does not contribute to the binding's state or score. It was added in 0.4.7
 within schema 1, so consumers must accept its absence and may ignore it.
