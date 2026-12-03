@@ -12,7 +12,7 @@ use std::cmp::Ordering;
 /// Wire schema of the `pace_snapshot` and `pace_capacity` results.
 pub(crate) const SCHEMA_VERSION: u8 = 1;
 /// Version of the thresholds, scores and reserve rule below.
-pub(crate) const POLICY_VERSION: u8 = 1;
+pub(crate) const POLICY_VERSION: u8 = 2;
 /// Owner reserve of the shared Claude weekly window: no new start at or below it.
 pub(crate) const OWNER_RESERVE_PERCENT: f64 = 10.0;
 /// Upper bound between pace evaluations while scores drift with time.
@@ -167,6 +167,10 @@ pub(crate) struct WindowInput<'a> {
     pub window: &'a str,
     /// Latest raw remaining percentage.
     pub remaining_percent: Option<f64>,
+    /// Protects the Claude shared weekly owner allowance.
+    pub reserve_adjusted: bool,
+    /// Fresh usable balance of a governing shared window, in percentage points.
+    pub shared_cap_percent: Option<f64>,
     /// Latest raw reset time.
     pub reset_at: Option<f64>,
     /// Observation time of the latest sample.
@@ -190,8 +194,12 @@ pub(crate) struct WindowInput<'a> {
 pub(crate) struct WindowPace {
     pub pace_state: PaceState,
     pub reason_code: &'static str,
-    /// Fresh remaining percentage used by the decision.
+    /// Fresh raw remaining percentage, or zero under an exhaustion latch.
     pub remaining_percent: Option<f64>,
+    /// Fresh balance after the owner reserve or shared window cap.
+    pub effective_remaining_percent: Option<f64>,
+    /// Whether this window protects the Claude weekly owner allowance.
+    pub reserve_adjusted: bool,
     pub period_seconds: Option<f64>,
     pub period_basis: Option<&'static str>,
     pub time_share: Option<f64>,
@@ -219,6 +227,8 @@ impl WindowPace {
             pace_state: state,
             reason_code: reason,
             remaining_percent: None,
+            effective_remaining_percent: None,
+            reserve_adjusted: false,
             period_seconds: None,
             period_basis: None,
             time_share: None,
@@ -260,10 +270,11 @@ pub(crate) fn base_score(state: PaceState, ratio: f64, time_share: f64) -> Optio
 
 /// Earliest future time at which a pure read could change this window's state.
 ///
-/// With a fixed balance `R`, the ratio and surplus rise and the projection
-/// improves as the reset approaches, so each threshold has one crossing time.
+/// With a fixed effective balance, each threshold has one crossing time.
+/// `allowance` is the maximum spendable balance in percentage points.
 fn next_crossing(
     remaining: f64,
+    allowance: f64,
     reset: f64,
     period: f64,
     burn: Option<f64>,
@@ -276,11 +287,11 @@ fn next_crossing(
         BURN_HOLD_RATIO,
         BURN_ENTRY_RATIO,
     ] {
-        candidates.push(reset - remaining * period / (100.0 * ratio));
+        candidates.push(reset - remaining * period / (allowance * ratio));
     }
     for surplus in [BURN_HOLD_SURPLUS_PP, BURN_ENTRY_SURPLUS_PP] {
         if remaining > surplus {
-            candidates.push(reset - (remaining - surplus) * period / 100.0);
+            candidates.push(reset - (remaining - surplus) * period / allowance);
         }
     }
     if let Some(rate) = burn.filter(|rate| *rate > 0.0) {
@@ -292,12 +303,14 @@ fn next_crossing(
         .min_by(f64::total_cmp)
 }
 
-/// Evaluates one window at `at`, testing exhaustion, unknown, conserve, burn, steady.
+/// Evaluates raw exhaustion and freshness before pacing the spendable balance.
 pub(crate) fn evaluate(input: &WindowInput<'_>, at: f64) -> WindowPace {
     use PaceState::{Burn, Conserve, Exhausted, Steady, Unknown};
     if let Some(reset) = input.latch {
         let mut pace = WindowPace::bare(Exhausted, "exhaustion_latched");
         pace.remaining_percent = Some(0.0);
+        pace.effective_remaining_percent = Some(0.0);
+        pace.reserve_adjusted = input.reserve_adjusted;
         pace.state_until = reset.and_then(finite);
         return pace;
     }
@@ -337,12 +350,42 @@ pub(crate) fn evaluate(input: &WindowInput<'_>, at: f64) -> WindowPace {
     if remaining == 0.0 {
         let mut pace = WindowPace::bare(Exhausted, "no_remaining");
         pace.remaining_percent = Some(0.0);
+        pace.effective_remaining_percent = Some(0.0);
+        pace.reserve_adjusted = input.reserve_adjusted;
         pace.state_until = Some(until);
         return pace;
     }
     let mut pace = WindowPace::bare(Unknown, "missing_reset");
     pace.remaining_percent = Some(remaining);
+    let reserve = if input.reserve_adjusted {
+        OWNER_RESERVE_PERCENT
+    } else {
+        0.0
+    };
+    let allowance = 100.0 - reserve;
+    let effective = (remaining - reserve).max(0.0);
+    let effective = input
+        .shared_cap_percent
+        .map_or(effective, |cap| effective.min(cap));
+    pace.effective_remaining_percent = Some(effective);
+    pace.reserve_adjusted = input.reserve_adjusted;
     let Some(reset) = reset else {
+        if remaining >= 99.5 {
+            let ratio = remaining / 100.0;
+            pace.pace_state = Steady;
+            pace.reason_code = "idle_window";
+            if let Some(period) = period(input.window) {
+                pace.period_seconds = Some(period.seconds);
+                pace.period_basis = Some(period.basis);
+            }
+            pace.time_share = Some(1.0);
+            pace.even_remaining_percent = Some(100.0);
+            pace.pace_ratio = Some(ratio);
+            pace.surplus_pp = Some(remaining - 100.0);
+            pace.decision_basis = Some("balance_only");
+            pace.base_score = base_score(Steady, ratio, 1.0);
+            pace.state_until = Some(until);
+        }
         return pace;
     };
     let Some(period) = period(input.window) else {
@@ -357,12 +400,12 @@ pub(crate) fn evaluate(input: &WindowInput<'_>, at: f64) -> WindowPace {
         return pace;
     }
     let time_share = ((reset - at) / period.seconds).min(1.0);
-    let even = 100.0 * time_share;
+    let even = allowance * time_share;
     let (Some(time_share), Some(even), Some(ratio), Some(surplus)) = (
         finite(time_share),
         finite(even),
-        finite(remaining / even),
-        finite(remaining - even),
+        finite(effective / even),
+        finite(effective - even),
     ) else {
         pace.reason_code = "invalid_metric";
         return pace;
@@ -379,7 +422,7 @@ pub(crate) fn evaluate(input: &WindowInput<'_>, at: f64) -> WindowPace {
         && input
             .burn_span_seconds
             .is_some_and(|span| span.is_finite() && span >= MIN_PROJECTION_SPAN_SECONDS);
-    let projected = burn.and_then(|rate| finite(remaining - rate * hours_left));
+    let projected = burn.and_then(|rate| finite(effective - rate * hours_left));
     pace.projected_left_pp = projected;
     pace.projection_status = match (reliable, projected) {
         (true, Some(_)) => ProjectionStatus::Reliable,
@@ -387,7 +430,7 @@ pub(crate) fn evaluate(input: &WindowInput<'_>, at: f64) -> WindowPace {
     };
     pace.runout_at = burn
         .filter(|rate| *rate > 0.0)
-        .and_then(|rate| finite(at + remaining / rate * 3600.0));
+        .and_then(|rate| finite(at + effective / rate * 3600.0));
     let reliable_projection = projected.filter(|_| reliable);
     pace.decision_basis = Some(if reliable_projection.is_some() {
         "projection"
@@ -417,7 +460,7 @@ pub(crate) fn evaluate(input: &WindowInput<'_>, at: f64) -> WindowPace {
         return pace;
     }
     pace.state_until = Some(
-        next_crossing(remaining, reset, period.seconds, burn, at)
+        next_crossing(effective, allowance, reset, period.seconds, burn, at)
             .map_or(until, |crossing| crossing.min(until)),
     );
     pace
@@ -440,6 +483,7 @@ fn input_from<'a>(
         burn_span_seconds: forecast.burn_span_seconds.filter(|_| forecast.known),
         latch: None,
         prior,
+        ..Default::default()
     }
 }
 
@@ -634,7 +678,14 @@ pub(crate) fn owner_reserve(candidates: &[&WindowPace]) -> OwnerReserve {
         .into(),
         remaining_percent: Some(remaining),
         headroom_pp: finite(remaining - OWNER_RESERVE_PERCENT),
-        projected_headroom_pp: projected.and_then(|left| finite(left - OWNER_RESERVE_PERCENT)),
+        projected_headroom_pp: projected.and_then(|left| {
+            // The adjusted projection starts at max(raw - reserve, 0).
+            if window.reserve_adjusted {
+                finite(left + (remaining - OWNER_RESERVE_PERCENT).min(0.0))
+            } else {
+                finite(left - OWNER_RESERVE_PERCENT)
+            }
+        }),
     }
 }
 
@@ -745,15 +796,27 @@ mod tests {
     /// The design's four worked examples, including the reserve-aware Claude case.
     #[test]
     fn worked_examples() {
-        let claude = evaluate(&with_burn(input("seven_day", 13.0, 9.0), 0.3), NOW);
-        assert_eq!(claude.pace_state, PaceState::Burn);
-        assert_eq!(claude.reason_code, "surplus_before_reset");
-        close(claude.even_remaining_percent, 5.357);
-        close(claude.pace_ratio, 2.427);
-        close(claude.projected_left_pp, 10.3);
+        let raw = with_burn(input("seven_day", 13.0, 9.0), 0.3);
+        let ordinary = evaluate(&raw, NOW);
+        assert_eq!(ordinary.pace_state, PaceState::Burn);
+        close(ordinary.effective_remaining_percent, 13.0);
+        close(ordinary.pace_ratio, 2.427);
+        close(ordinary.projected_left_pp, 10.3);
+        let claude = evaluate(
+            &WindowInput {
+                reserve_adjusted: true,
+                ..raw
+            },
+            NOW,
+        );
+        assert_eq!(claude.pace_state, PaceState::Conserve);
+        assert_eq!(claude.reason_code, "behind_even_pace");
+        close(claude.even_remaining_percent, 4.821);
+        close(claude.pace_ratio, 0.622);
+        close(claude.projected_left_pp, 0.3);
         assert_eq!(claude.projection_status, ProjectionStatus::Reliable);
         assert_eq!(claude.decision_basis, Some("projection"));
-        close(claude.base_score.map(round_score), 2.350);
+        close(claude.base_score.map(round_score), 0.656);
         let reserve = owner_reserve(&[&claude]);
         assert_eq!(reserve.status, "clear");
         close(reserve.headroom_pp, 3.0);
@@ -767,7 +830,7 @@ mod tests {
             Some(reserve),
         );
         assert_eq!(decision.eligibility, Eligibility::Eligible);
-        assert_eq!(decision.effective_score, Some(2.35));
+        assert_eq!(decision.effective_score, Some(0.656));
 
         let glm = evaluate(&input("seven_day", 74.0, 48.0), NOW);
         assert_eq!(glm.pace_state, PaceState::Burn);
@@ -789,6 +852,23 @@ mod tests {
         close(opencode.even_remaining_percent, 70.0);
         close(opencode.pace_ratio, 0.043);
         close(opencode.base_score.map(round_score), 0.511);
+    }
+
+    /// Full weekly quota starts at even pace after accounting for the reserve.
+    #[test]
+    fn full_reserved_window_starts_on_pace() {
+        let pace = evaluate(
+            &WindowInput {
+                reserve_adjusted: true,
+                ..input("seven_day", 100.0, 168.0)
+            },
+            NOW,
+        );
+        assert_eq!(pace.pace_state, PaceState::Steady);
+        assert_eq!(pace.remaining_percent, Some(100.0));
+        assert_eq!(pace.effective_remaining_percent, Some(90.0));
+        assert_eq!(pace.even_remaining_percent, Some(90.0));
+        assert_eq!(pace.pace_ratio, Some(1.0));
     }
 
     /// Entry thresholds are inclusive at their stated edges.
@@ -884,6 +964,19 @@ mod tests {
         let mut no_reset = input("five_hour", 50.0, 1.0);
         no_reset.reset_at = None;
         assert_eq!(reason(no_reset), "missing_reset");
+        let no_reset = |remaining_percent, valid_until| WindowInput {
+            remaining_percent: Some(remaining_percent),
+            reset_at: None,
+            valid_until: Some(valid_until),
+            ..input("five_hour", 100.0, 1.0)
+        };
+        assert_eq!(reason(no_reset(99.49, NOW + 900.0)), "missing_reset");
+        assert_eq!(reason(no_reset(99.5, NOW + 900.0)), "idle_window");
+        let stale_idle = WindowInput {
+            observed_at: Some(NOW - 900.0),
+            ..no_reset(100.0, NOW - 1.0)
+        };
+        assert_eq!(reason(stale_idle), "stale_observation");
         let mut elapsed = input("five_hour", 0.0, 1.0);
         elapsed.reset_at = Some(NOW);
         assert_eq!(reason(elapsed), "reset_elapsed");

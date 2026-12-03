@@ -1489,10 +1489,10 @@ instance = "fixture-instance"
     }
 
     /// Records collector windows `(pool, window, models, remaining, reset)` observed at `at`.
-    fn pace_record(
+    fn pace_record<R: Copy + Into<Option<f64>>>(
         engine: &Engine,
         account: &str,
-        windows: &[(&str, &str, &[&str], f64, f64)],
+        windows: &[(&str, &str, &[&str], f64, R)],
         extra: Value,
         at: f64,
     ) {
@@ -1508,7 +1508,7 @@ instance = "fixture-instance"
         };
         let mut raw = json!({"version":1,"windows":windows.iter().map(|(pool, window, models, remaining, reset)| json!({
             "pool":pool,"window":window,"models":models,"remaining_percent":remaining,
-            "observed_at":at,"valid_until":at + 900.0,"reset_at":reset})).collect::<Vec<_>>()});
+            "observed_at":at,"valid_until":at + 900.0,"reset_at":(*reset).into()})).collect::<Vec<_>>()});
         if let (Some(raw), Some(extra)) = (raw.as_object_mut(), extra.as_object()) {
             raw.extend(extra.clone());
         }
@@ -1562,8 +1562,65 @@ instance = "fixture-instance"
             .unwrap()
     }
 
-    /// Weekly burn, monthly conserve, scoped membership, the 10% reserve with ingest
-    /// hysteresis, reserve expiry and credit isolation, all through stored observations.
+    /// An idle 5h window and tight weekly headroom produce an eligible Claude
+    /// ranking with at most one point of spendable quota in either weekly window.
+    #[test]
+    fn pace_reads_idle_and_cap_claude_windows() {
+        let (_root, engine) = pace_engine();
+        const ALL: &[&str] = &["opus", "sonnet", "fable"];
+        let reset = Some(PACE_NOW + 3.0 * 3600.0);
+        let windows = [
+            ("primary", "five_hour", ALL, 100.0, None),
+            ("secondary", "seven_day", ALL, 11.0, reset),
+            ("model:fable", "seven_day", &["fable"][..], 33.0, reset),
+        ];
+        for at in [PACE_NOW - 7200.0, PACE_NOW] {
+            pace_record(&engine, "claude-acct", &windows, json!({}), at);
+        }
+        let snapshot = engine
+            .pace_snapshot_at(&["claude-acct".into()], None, PACE_NOW)
+            .unwrap();
+        let windows = snapshot["accounts"][0]["windows"].as_array().unwrap();
+        let window = |lane| {
+            windows
+                .iter()
+                .find(|window| window["lane"] == lane)
+                .unwrap()
+        };
+        let idle = window("primary");
+        assert_eq!(idle["pace_state"], "steady");
+        assert_eq!(idle["reason_code"], "idle_window");
+        assert_eq!(idle["reset_at"], Value::Null);
+        assert_eq!(idle["time_share"], 1.0);
+        assert_eq!(idle["even_remaining_percent"], 100.0);
+        assert_eq!(idle["pace_ratio"], 1.0);
+        assert_eq!(idle["surplus_pp"], 0.0);
+        assert_eq!(idle["base_score"], 1.0);
+        let shared = window("secondary");
+        assert_eq!(shared["pace_state"], "conserve");
+        assert_eq!(shared["remaining_percent"], 11.0);
+        assert_eq!(shared["effective_remaining_percent"], 1.0);
+        assert_eq!(shared["reserve_adjusted"], true);
+        assert_eq!(shared["projected_left_pp"], 1.0);
+        let fable = window("model:fable");
+        assert_eq!(fable["pace_state"], "conserve");
+        assert_eq!(fable["remaining_percent"], 33.0);
+        assert_eq!(fable["effective_remaining_percent"], 1.0);
+        assert_eq!(fable["projected_left_pp"], 1.0);
+        assert_eq!(
+            fable["capped_by"],
+            json!({
+                "lane": "secondary", "source": "fixture-source", "window": "seven_day"
+            })
+        );
+        let capacity = engine.pace_capacity_at(None, PACE_NOW).unwrap();
+        assert_eq!(capacity["providers"][0]["provider"], "claude");
+        assert_eq!(capacity["providers"][0]["pace_state"], "conserve");
+        assert_eq!(capacity["providers"][0]["eligibility"], "eligible");
+    }
+
+    /// Verifies window binding, reserve blocking and expiry, and credit isolation
+    /// through stored observations.
     #[test]
     fn pace_reads_bind_windows_and_apply_the_claude_reserve() {
         let (_root, engine) = pace_engine();
@@ -1589,12 +1646,12 @@ instance = "fixture-instance"
         );
         let snapshot = engine.pace_snapshot_at(&[], None, PACE_NOW).unwrap();
         assert_eq!(snapshot["schema_version"], 1);
-        assert_eq!(snapshot["pace_policy_version"], 1);
+        assert_eq!(snapshot["pace_policy_version"], 2);
         assert_eq!(snapshot["priority_revision"], 0);
         let opus = pace_binding_of(&snapshot, "opus");
-        assert_eq!(opus["pace_state"], "burn");
+        assert_eq!(opus["pace_state"], "conserve");
         assert_eq!(opus["eligibility"], "eligible");
-        assert_eq!(opus["effective_score"], 2.35);
+        assert_eq!(opus["effective_score"], 0.656);
         assert_eq!(opus["binding_window"]["lane"], "secondary");
         assert_eq!(opus["reserve"]["status"], "clear");
         // Scoped membership: the fable cap governs only fable.
@@ -1619,11 +1676,11 @@ instance = "fixture-instance"
         assert_eq!(
             order,
             [
-                (json!("claude"), json!(3.839)),
+                (json!("claude"), json!(0.656)),
                 (json!("opencode-go"), json!(0.511))
             ]
         );
-        assert_eq!(capacity["providers"][0]["models"][0]["model"], "fable");
+        assert_eq!(capacity["providers"][0]["models"][0]["model"], "opus");
         let wire = capacity.to_string();
         assert!(!wire.contains("claude-acct") && !wire.contains("oc-acct"));
         assert!(!wire.contains("\"lane\""));
@@ -1639,8 +1696,7 @@ instance = "fixture-instance"
         assert_eq!(legacy_kimi["model"], "kimi");
         assert!((legacy_kimi["best_priority"].as_f64().unwrap() - 0.18).abs() < 1e-9);
 
-        // 9% one minute later: still burn through the stored hysteresis anchor, but
-        // the reserve blocks every Claude row while pace keeps the physical balance.
+        // 9% one minute later: the raw balance blocks every Claude row.
         let later = PACE_NOW + 60.0;
         pace_record(
             &engine,
@@ -1657,7 +1713,7 @@ instance = "fixture-instance"
             assert_eq!(binding["effective_score"], Value::Null, "{model}");
         }
         let opus = pace_binding_of(&snapshot, "opus");
-        assert_eq!(opus["pace_state"], "burn");
+        assert_eq!(opus["pace_state"], "conserve");
         assert_eq!(opus["reserve"]["status"], "blocked");
         let capacity = engine.pace_capacity_at(None, later).unwrap();
         assert_eq!(capacity["providers"][0]["provider"], "opencode-go");
@@ -2098,13 +2154,14 @@ fn claude_subscription(config: &QuotaConfig, account: &AccountId) -> bool {
     })
 }
 
-/// Evaluates every physical window and active latch of one account at `at`.
+/// Evaluates shared windows first so model-scoped windows can use their balance.
 ///
 /// A latch whose window has no stored row still yields an exhausted window.
 fn pace_windows(
     windows: &[WindowView],
     latches: &[LatchView],
     anchors: &BTreeMap<(String, String, String), pace::Anchor>,
+    claude: bool,
     at: f64,
 ) -> Vec<PaceWindowView> {
     let scope = |lane: &str| {
@@ -2114,8 +2171,9 @@ fn pace_windows(
             "shared"
         }
     };
-    let mut result = Vec::with_capacity(windows.len());
-    for window in windows {
+    let reserve_adjusted =
+        |lane: &str, window: &str| claude && window == "seven_day" && scope(lane) == "shared";
+    let evaluate = |window: &WindowView, cap: Option<(&PaceWindowView, f64)>| {
         let latch = latches.iter().find(|latch| {
             latch.active
                 && latch.lane == window.lane
@@ -2141,10 +2199,12 @@ fn pace_windows(
                 burn_span_seconds: window.forecast.burn_span_seconds.filter(|_| known),
                 latch: latch.map(|latch| latch.reset_at),
                 prior,
+                reserve_adjusted: reserve_adjusted(&window.lane, &window.window),
+                shared_cap_percent: cap.map(|(_, balance)| balance),
             },
             at,
         );
-        result.push(PaceWindowView {
+        PaceWindowView {
             lane: window.lane.clone(),
             source: window.source.clone(),
             window: window.window.clone(),
@@ -2156,10 +2216,22 @@ fn pace_windows(
             reset_at: window.last_reset_at,
             last_remaining_percent: window.last_remaining_percent,
             latched: latch.is_some(),
+            capped_by: cap
+                .filter(|(_, balance)| {
+                    pace.effective_remaining_percent == Some(*balance)
+                        && pace.remaining_percent.is_some_and(|raw| raw > *balance)
+                })
+                .map(|(shared, _)| shared.reference()),
             pace,
-        });
-    }
-    for latch in latches.iter().filter(|latch| {
+        }
+    };
+    let mut result: Vec<_> = windows
+        .iter()
+        .enumerate()
+        .filter(|(_, window)| scope(&window.lane) == "shared")
+        .map(|(index, window)| (index, evaluate(window, None)))
+        .collect();
+    for (index, latch) in latches.iter().enumerate().filter(|(_, latch)| {
         latch.active
             && !windows.iter().any(|window| {
                 window.lane == latch.lane
@@ -2171,26 +2243,55 @@ fn pace_windows(
             &pace::WindowInput {
                 window: &latch.window,
                 latch: Some(latch.reset_at),
+                reserve_adjusted: reserve_adjusted(&latch.lane, &latch.window),
                 ..Default::default()
             },
             at,
         );
-        result.push(PaceWindowView {
-            lane: latch.lane.clone(),
-            source: latch.source.clone(),
-            window: latch.window.clone(),
-            label: pace::label(&latch.window).to_owned(),
-            scope: scope(&latch.lane),
-            models: latch.models.clone(),
-            observed_at: Some(latch.observed_at),
-            valid_until: None,
-            reset_at: latch.reset_at,
-            last_remaining_percent: Some(0.0),
-            latched: true,
-            pace,
-        });
+        result.push((
+            windows.len() + index,
+            PaceWindowView {
+                lane: latch.lane.clone(),
+                source: latch.source.clone(),
+                window: latch.window.clone(),
+                label: pace::label(&latch.window).to_owned(),
+                scope: scope(&latch.lane),
+                models: latch.models.clone(),
+                observed_at: Some(latch.observed_at),
+                valid_until: None,
+                reset_at: latch.reset_at,
+                last_remaining_percent: Some(0.0),
+                latched: true,
+                capped_by: None,
+                pace,
+            },
+        ));
     }
-    result
+    let shared_count = result.len();
+    for (index, window) in windows.iter().enumerate() {
+        let Some(model) = window.lane.strip_prefix("model:") else {
+            continue;
+        };
+        let cap = result[..shared_count]
+            .iter()
+            .map(|(_, shared)| shared)
+            .filter(|shared| {
+                shared.scope == "shared"
+                    && shared.window == window.window
+                    && shared.pace.pace_state != pace::PaceState::Unknown
+                    && governs(&shared.models, &shared.lane, model)
+            })
+            .filter_map(|shared| {
+                shared
+                    .pace
+                    .effective_remaining_percent
+                    .map(|balance| (shared, balance))
+            })
+            .min_by(|(_, left), (_, right)| left.total_cmp(right));
+        result.push((index, evaluate(window, cap)));
+    }
+    result.sort_unstable_by_key(|(index, _)| *index);
+    result.into_iter().map(|(_, window)| window).collect()
 }
 
 /// Decides one binding from its governing pace windows and, for Claude, the owner reserve.
@@ -2465,7 +2566,7 @@ fn account_view(
         return Err("response_too_large");
     }
     let claude = claude_subscription(config, account);
-    let pace_windows = pace_windows(&windows, &latches, &history.pace_anchors, at);
+    let pace_windows = pace_windows(&windows, &latches, &history.pace_anchors, claude, at);
     let mut pace_bindings = Vec::with_capacity(bindings.len());
     let mut models = Vec::with_capacity(bindings.len());
     for (provider, model, native_model) in bindings {

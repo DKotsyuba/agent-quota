@@ -317,7 +317,7 @@ source = "fixture-source"
         assert!(output.status.success());
         let pace: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(pace["schema_version"], 1);
-        assert_eq!(pace["pace_policy_version"], 1);
+        assert_eq!(pace["pace_policy_version"], 2);
         assert_eq!(pace["priority_revision"], 0);
         assert!(pace[method_key].is_array(), "{pace}");
     }
@@ -688,13 +688,13 @@ async fn hook_context_reinjects_only_for_changed_session_context() {
     let make_capacity = |state: &str, remaining: f64| {
         let window = json!({"window":"five_hour","label":"5h","scope":"shared",
             "pace_state":state,"reason_code":"on_pace","remaining_percent":remaining,
-            "last_remaining_percent":remaining,"reset_at":2000.0,"observed_at":990.0,
+            "effective_remaining_percent":remaining,"reserve_adjusted":false,"last_remaining_percent":remaining,"reset_at":2000.0,"observed_at":990.0,
             "valid_until":1900.0,"period_seconds":18000.0,"period_basis":"standard",
             "time_share":0.1,"even_remaining_percent":10.0,"pace_ratio":remaining / 10.0,
             "surplus_pp":remaining - 10.0,"burn_percent_per_hour":null,"projected_left_pp":null,
             "projection_status":"insufficient_history","decision_basis":"balance_only",
             "runout_at":null,"base_score":1.0});
-        json!({"version":1,"result":{"schema_version":1,"pace_policy_version":1,
+        json!({"version":1,"result":{"schema_version":1,"pace_policy_version":2,
         "source_epoch":"e","revision":1,"config_revision":"c","priority_revision":0,
         "evaluated_at":1000.0,"reevaluate_at":1300.0,
         "coverage":{"state":"complete","incomplete":false},"providers":[{"provider":"codex",

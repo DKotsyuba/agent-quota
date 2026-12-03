@@ -249,7 +249,7 @@ adapter. This ranking has no redemption or spending effect.
 ## Pace reads
 
 `pace_snapshot` and `pace_capacity` are opt-in reads added within protocol
-version 1. Their results carry `schema_version: 1` and `pace_policy_version: 1`;
+version 1. Their results carry `schema_version: 1` and `pace_policy_version: 2`;
 a service older than these methods answers `unsupported_method`. They use the
 scope, byte limits and safe errors of `snapshot` and `capacity` respectively,
 and evaluate one store read, configuration revision and clock per response. The
@@ -260,7 +260,8 @@ version or unsupported method as unavailable pace, never as capacity.
 
 ### Window metrics and states
 
-At `evaluated_at` let `R` be the fresh remaining percentage, `H` the time to a
+At `evaluated_at` let `R` be the effective remaining percentage, `A` the
+spendable allowance (normally 100 pp), `H` the time to a
 future reset and `D` the cycle: 5h for `five_hour`, 168h for `seven_day`, the
 provider-declared minutes for Codex `min<N>`, and a 30-day estimate for
 `monthly` (`period_basis` `standard`, `provider_window` or `estimated_30d`).
@@ -270,7 +271,7 @@ is unknown (`reset_outside_period`, `missing_period`). No period is inferred
 from observations.
 
 ```text
-time_share = min(1, H / D)        even_remaining_percent = 100 * time_share
+time_share = min(1, H / D)        even_remaining_percent = A * time_share
 pace_ratio = R / even_remaining_percent        surplus_pp = R - even_remaining_percent
 projected_left_pp = R - burn_percent_per_hour * H(hours)
 ```
@@ -284,10 +285,13 @@ in this order:
 | `pace_state` | Entry | Hysteresis |
 | --- | --- | --- |
 | `exhausted` | Active exhaustion latch (`exhaustion_latched`) or fresh 0% (`no_remaining`) | Follows the latch; after an elapsed reset, waits for fresh evidence |
-| `unknown` | Missing, stale, future-dated or unusable evidence, elapsed or missing reset, unknown period, unrepresentable metric | None; reason and last observation are kept |
+| `unknown` | Missing, stale, future-dated or unusable evidence, elapsed reset or missing reset with a positive balance below 99.5%, unknown period, unrepresentable metric | None; reason and last observation are kept |
 | `conserve` | Reliable negative projection (`projected_runout`) or ratio ≤ 0.75 (`behind_even_pace`) | Exits at ratio ≥ 0.90 with no negative reliable projection |
 | `burn` | Ratio ≥ 1.30 and surplus ≥ 5 pp, no negative reliable projection (`surplus_before_reset`) | Held while ratio > 1.15 and surplus ≥ 3 pp |
-| `steady` | Other pace-computable windows (`on_pace`) | Entry thresholds |
+| `steady` | Fresh balance ≥99.5% without a reset (`idle_window`), or other pace-computable windows (`on_pace`) | Entry thresholds |
+
+An idle window has time share 1, even balance 100%, ratio raw remaining / 100,
+surplus raw remaining − 100 pp, score 1 and no reset projection.
 
 The hysteresis anchor is the state recorded at ingest for the exact physical
 window, sample and reset cycle: ingest first advances the previous sample's
@@ -304,13 +308,19 @@ Each binding (provider, account, offered and native model) is evaluated over
 all its governing windows, shared and model-scoped. Exhausted binds first,
 then unknown, then conserve (lowest score); otherwise the highest burn score,
 or steady. Ties use the earliest reset, then the exact window key. Accounts of
-a Claude subscription (a `claude-code` harness or `anthropic` auth family)
+a Claude provider subscription
 carry `reserve`: the fresh shared `seven_day` counter (`weekly_all`) must exceed
 10%. At or below it every Claude binding of that account is `blocked` with
 `owner_reserve`; without a fresh counter it is `blocked` with
-`owner_reserve_unverified`. The reserve is independent of pace, so a 13%
-weekly window can still be `burn`. `headroom_pp` and `projected_headroom_pp`
-are signed points above the reserve now and at reset.
+`owner_reserve_unverified`. Shared Claude weekly pace uses a 90 pp allowance
+and max(raw balance − 10, 0) as its effective balance. A model window is
+capped by the lowest fresh usable balance among its shared windows of the
+same period and account. `remaining_percent` reports the raw balance,
+`effective_remaining_percent` reports the balance used for active pace,
+and `reserve_adjusted` indicates that the owner reserve was applied.
+`capped_by` is the exact shared window reference in the account snapshot
+when the cap reduces the balance, otherwise null. `headroom_pp` and
+`projected_headroom_pp` are signed points above reserve now and at reset.
 
 `eligibility` is `eligible` (scored), `unverified` (unknown pace, a fallback only
 where all owner policy is verified) or `blocked`. `effective_score` is
@@ -339,22 +349,22 @@ account-free projection below over the same accounts.
 `coverage` (`state`, `incomplete`) and `providers`:
 
 ```json
-{"schema_version":1,"pace_policy_version":1,"source_epoch":"...","revision":12,
+{"schema_version":1,"pace_policy_version":2,"source_epoch":"...","revision":12,
  "config_revision":"...","priority_revision":0,"evaluated_at":1796212800.0,
  "reevaluate_at":1796213100.0,"coverage":{"state":"complete","incomplete":false},
- "providers":[{"provider":"claude","score":2.35,"pace_state":"burn","eligibility":"eligible",
-   "models":[{"model":"claude-opus-5-5","native_model":"claude-opus-5-5","pace_state":"burn",
-     "eligibility":"eligible","reason_code":"surplus_before_reset","base_score":2.3502,
-     "effective_multiplier":1.0,"effective_score":2.35,"valid_until":1796213700.0,
+ "providers":[{"provider":"claude","score":0.656,"pace_state":"conserve","eligibility":"eligible",
+   "models":[{"model":"claude-opus-5-5","native_model":"claude-opus-5-5","pace_state":"conserve",
+     "eligibility":"eligible","reason_code":"behind_even_pace","base_score":0.6556,
+     "effective_multiplier":1.0,"effective_score":0.656,"valid_until":1796213700.0,
      "reserve":{"threshold_percent":10.0,"status":"clear","remaining_percent":13.0,
        "headroom_pp":3.0,"projected_headroom_pp":0.3},
      "priority_expires_at":null,"evidence":"fresh","newest_observed_at":1796212740.0,
-     "binding_window":{"window":"seven_day","label":"7d","scope":"shared","pace_state":"burn",
-       "reason_code":"surplus_before_reset","remaining_percent":13.0,"reset_at":1796245200.0,
+     "binding_window":{"window":"seven_day","label":"7d","scope":"shared","pace_state":"conserve",
+       "reason_code":"behind_even_pace","remaining_percent":13.0,"effective_remaining_percent":3.0,"reserve_adjusted":true,"reset_at":1796245200.0,
        "period_seconds":604800.0,"period_basis":"standard","time_share":0.0536,
-       "even_remaining_percent":5.357,"pace_ratio":2.427,"surplus_pp":7.643,
-       "burn_percent_per_hour":0.3,"projected_left_pp":10.3,"projection_status":"reliable",
-       "decision_basis":"projection","runout_at":1796368800.0,"base_score":2.3502,"...":"..."},
+       "even_remaining_percent":4.821,"pace_ratio":0.622,"surplus_pp":-1.821,
+       "burn_percent_per_hour":0.3,"projected_left_pp":0.3,"projection_status":"reliable",
+       "decision_basis":"projection","runout_at":1796248800.0,"base_score":0.6556,"...":"..."},
      "windows":["... governing windows, binding window first, at most 8 ..."]}]}]}
 ```
 

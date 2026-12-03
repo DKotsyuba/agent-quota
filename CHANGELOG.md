@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.4
+
+- Recognize idle quota windows, pace Claude shared weekly quota above the owner reserve, and cap model windows by their shared allowance.
+
 ## 0.4.3
 
 ### Fixed
