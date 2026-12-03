@@ -158,6 +158,11 @@ pub struct SourceConfig {
     /// Only meaningful when the owner's own sessions share this subscription; off by default.
     #[serde(default)]
     pub owner_reserve: bool,
+    /// Collected and published in snapshots for the owner's dashboard only; never
+    /// offered to agents. Off by default. Such a source gets no owner reserve and
+    /// takes no part in capacity, pace capacity, the hook or priority targets.
+    #[serde(default)]
+    pub observe_only: bool,
     /// Quota acquisition mode; omitted means executable collection.
     #[serde(default)]
     pub limits_source: LimitsSource,
@@ -283,6 +288,27 @@ impl QuotaConfig {
         let config: Self = toml::from_str(text).map_err(|_| "config_invalid".to_owned())?;
         config.validate()?;
         Ok(config)
+    }
+
+    /// Whether every source of a configured account is `observe_only`, so agents
+    /// must not see the account. False for an account with any normal source.
+    pub fn observe_only(&self, account: &AccountId) -> bool {
+        self.sources
+            .iter()
+            .filter(|source| &source.account == account)
+            .all(|source| source.observe_only)
+    }
+
+    /// The configuration as agents see it: observe-only sources, and provider
+    /// ranking entries kept only for them, removed.
+    pub fn agent_config(&self) -> Self {
+        let mut config = self.clone();
+        config.sources.retain(|source| !source.observe_only);
+        let sources = &config.sources;
+        config
+            .providers
+            .retain(|provider, _| sources.iter().any(|source| &source.provider == provider));
+        config
     }
 
     /// Checks numeric/resource bounds and account/source consistency without reading stores.
@@ -649,6 +675,42 @@ source = "provider-quota"
             QuotaConfig::parse(
                 &fixture().replace("[[sources]]", "[[sources]]\nexecution = \"sudo\"",)
             )
+            .unwrap_err(),
+            "config_invalid"
+        );
+    }
+
+    /// `observe_only` defaults to off, parses, and leaves the collection plan intact.
+    #[test]
+    fn observe_only_defaults_off_and_keeps_the_source_collected() {
+        let default = QuotaConfig::parse(fixture()).unwrap();
+        assert!(!default.sources[0].observe_only);
+        assert!(!default.observe_only(&default.sources[0].account));
+        assert_eq!(default.agent_config().sources.len(), 1);
+        let text = fixture().replace(
+            "provider = \"openai\"",
+            "provider = \"claude-owner\"\nobserve_only = true",
+        ) + "\n[providers.claude-owner]\npriority_multiplier = 2.0\n";
+        let config = QuotaConfig::parse(&text).unwrap();
+        assert!(config.sources[0].observe_only);
+        assert_eq!(config.plan().unwrap().len(), 1);
+        // Agents see neither the source nor its ranking entry.
+        let agent = config.agent_config();
+        assert!(agent.sources.is_empty());
+        assert!(agent.providers.is_empty());
+        // A provider that also has a normal source stays a priority target.
+        let mut shared = config.clone();
+        let mut normal = config.sources[0].clone();
+        normal.observe_only = false;
+        shared.sources.push(normal);
+        assert!(!shared.observe_only(&shared.sources[0].account));
+        assert_eq!(shared.agent_config().sources.len(), 1);
+        assert_eq!(shared.agent_config().providers.len(), 1);
+        assert_eq!(
+            QuotaConfig::parse(&fixture().replace(
+                "native:codex",
+                "observe_only = 1\ncredential = \"native:codex\""
+            ))
             .unwrap_err(),
             "config_invalid"
         );

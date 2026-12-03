@@ -608,7 +608,7 @@ impl Engine {
         let resets = self.until_reset(&settings, at);
         let mut providers: Vec<&str> = Vec::new();
         for source in &settings.config.sources {
-            if !providers.contains(&source.provider.as_str()) {
+            if !source.observe_only && !providers.contains(&source.provider.as_str()) {
                 providers.push(&source.provider);
             }
         }
@@ -682,11 +682,12 @@ impl Engine {
         let actor = peer
             .filter(|uid| writers.contains(uid))
             .ok_or("unauthorized")?;
+        // A provider offered only by observe-only sources is not a priority target.
         let configured = settings
             .config
             .sources
             .iter()
-            .any(|source| source.provider == change.provider);
+            .any(|source| source.provider == change.provider && !source.observe_only);
         if let Some(result) = self
             .store
             .lock()
@@ -2137,6 +2138,179 @@ instance = "fixture-instance"
         (root, engine)
     }
 
+    /// Opens an engine like `priority_engine("[1000]")` and, when `provider` is
+    /// not empty, one more external Claude source with that provider name,
+    /// `observe_only = true` and `owner_reserve = true`. Its subscription is
+    /// nearly full, so it would outrank both normal accounts if agents saw it.
+    fn observe_engine(provider: &str) -> (tempfile::TempDir, Arc<Engine>) {
+        let (root, engine) = priority_engine("[1000]");
+        if !provider.is_empty() {
+            let path = root.path().join("config.toml");
+            let mut text = std::fs::read_to_string(&path).unwrap();
+            text.push_str(&format!(
+                "[[sources]]\naccount = \"claude-owner-acct\"\nprovider = \"{provider}\"\nauth_family = \"anthropic\"\ncredential = \"native:claude-code\"\nnative_directory = \"/synthetic\"\nowner_reserve = true\nobserve_only = true\nexecution = \"external\"\nmodels = [{{ id = \"opus\" }}, {{ id = \"owner-only\" }}]\n[sources.harness]\nid = \"claude-code\"\nbinary = \"/bin/true\"\n[sources.collector]\ncommand = \"/bin/true\"\nsource = \"fixture-source\"\n"
+            ));
+            std::fs::write(&path, text).unwrap();
+            engine.reload().unwrap();
+        }
+        (root, engine)
+    }
+
+    /// The observe-only source is listed for the owner and absent from every
+    /// agent read; under a shared provider name the normal binding is unchanged.
+    #[test]
+    fn observe_only_source_is_listed_but_never_offered_to_agents() {
+        assert_eq!(agent_coverage("partial", &[], &BTreeSet::new()), "partial");
+        let only_hidden = vec![json!({"account":"owner-acct"})];
+        let hidden = BTreeSet::from(["owner-acct"]);
+        assert_eq!(
+            agent_coverage("complete", &only_hidden, &hidden),
+            "complete"
+        );
+        assert_eq!(agent_coverage("partial", &only_hidden, &hidden), "complete");
+        assert_eq!(agent_coverage("unknown", &only_hidden, &hidden), "unknown");
+        let normal = vec![
+            json!({"account":"claude-acct"}),
+            json!({"account":"owner-acct"}),
+        ];
+        assert_eq!(agent_coverage("partial", &normal, &hidden), "partial");
+
+        let (_base_root, baseline) = observe_engine("");
+        for provider in ["claude-owner", "claude"] {
+            let (_root, engine) = observe_engine(provider);
+            pace_record(
+                &engine,
+                "claude-owner-acct",
+                &claude_windows(100.0),
+                json!({}),
+                PACE_NOW,
+            );
+
+            // The owner sees the account, flagged, in both snapshots.
+            let legacy = engine.snapshot_at(&[], None, PACE_NOW).unwrap();
+            let accounts = legacy["accounts"].as_array().unwrap();
+            let owner = &accounts
+                .iter()
+                .find(|account| account["account"] == "claude-owner-acct")
+                .unwrap();
+            assert_eq!(owner["observe_only"], true, "{provider}");
+            assert_eq!(owner["models"].as_array().unwrap().len(), 2);
+            for account in accounts
+                .iter()
+                .filter(|account| account["account"] != "claude-owner-acct")
+            {
+                assert!(account.get("observe_only").is_none(), "{provider}");
+            }
+            let pace = engine.pace_snapshot_at(&[], None, PACE_NOW).unwrap();
+            let paces = pace["accounts"].as_array().unwrap();
+            assert_eq!(paces.len(), 3, "{provider}");
+            let owner = &paces
+                .iter()
+                .find(|account| account["account"] == "claude-owner-acct")
+                .unwrap();
+            assert_eq!(owner["observe_only"], true, "{provider}");
+            // No owner reserve: the full balance is the effective balance.
+            let weekly = owner["windows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|window| window["window"] == "seven_day" && window["lane"] == "secondary")
+                .unwrap();
+            assert_eq!(weekly["reserve_adjusted"], false, "{provider}");
+            assert_eq!(weekly["effective_remaining_percent"], 100.0, "{provider}");
+            let opus = owner["bindings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|binding| binding["model"] == "opus")
+                .unwrap();
+            assert_eq!(opus["reserve"], Value::Null, "{provider}");
+            assert_eq!(opus["eligibility"], "eligible", "{provider}");
+            assert!(
+                opus["effective_score"]
+                    .as_f64()
+                    .is_some_and(|score| score > 1.0),
+                "{provider}"
+            );
+
+            // Agents get exactly the order of the configuration without it.
+            let pace_capacity = engine.pace_capacity_at(None, PACE_NOW).unwrap();
+            assert_eq!(
+                pace_capacity["providers"],
+                baseline.pace_capacity_at(None, PACE_NOW).unwrap()["providers"],
+                "{provider}"
+            );
+            assert_eq!(
+                pace["capacity"]["providers"], pace_capacity["providers"],
+                "{provider}"
+            );
+            let capacity = engine.capacity_at(None, PACE_NOW).unwrap();
+            assert_eq!(
+                capacity["providers"],
+                baseline.capacity_at(None, PACE_NOW).unwrap()["providers"],
+                "{provider}"
+            );
+            for wire in [pace_capacity.to_string(), capacity.to_string()] {
+                assert!(
+                    !wire.contains("owner") && !wire.contains("claude-owner-acct"),
+                    "{provider}"
+                );
+            }
+            assert_eq!(
+                engine.capacity_at(Some("owner-only"), PACE_NOW),
+                Err("unknown_model")
+            );
+            assert_eq!(
+                engine.pace_capacity_at(Some("owner-only"), PACE_NOW),
+                Err("unknown_model")
+            );
+            // The hook text is byte-identical to the one of the baseline.
+            let limit = crate::capacity::HOOK_DEFAULT_CHARS;
+            assert_eq!(
+                crate::pace_view::hook_block(pace_capacity.clone(), limit)
+                    .unwrap()
+                    .unwrap()
+                    .text,
+                crate::pace_view::hook_block(
+                    baseline.pace_capacity_at(None, PACE_NOW).unwrap(),
+                    limit
+                )
+                .unwrap()
+                .unwrap()
+                .text,
+                "{provider}"
+            );
+            assert_eq!(
+                crate::capacity::hook_block(capacity.clone(), limit)
+                    .unwrap()
+                    .text,
+                crate::capacity::hook_block(baseline.capacity_at(None, PACE_NOW).unwrap(), limit)
+                    .unwrap()
+                    .text,
+                "{provider}"
+            );
+
+            // Priority targets never include an observe-only-only provider.
+            let list = engine.priority_list_at(Some(OWNER), PACE_NOW).unwrap();
+            let listed: Vec<&str> = list["providers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry["provider"].as_str().unwrap())
+                .collect();
+            assert_eq!(listed, ["claude", "opencode-go"], "{provider}");
+            assert_eq!(
+                engine.priority_change_at(
+                    change("claude-owner", Some((Some(2.0), None, "day")), 0, ID1),
+                    Some(OWNER),
+                    PACE_NOW
+                ),
+                Err("unknown_provider"),
+                "{provider}"
+            );
+        }
+    }
+
     /// Builds a priority write as the IPC layer would.
     fn change(
         provider: &str,
@@ -2893,20 +3067,33 @@ struct AccountView {
     latches: Vec<LatchView>,
     advice: Vec<advice::CapacityAdvice>,
     advice_key: String,
+    /// True when every source of the account is `observe_only`: shown to the
+    /// owner, never offered to agents. Omitted otherwise.
+    #[serde(skip_serializing_if = "is_false")]
+    observe_only: bool,
     /// Pace windows and binding decisions, published only by the pace reads.
     #[serde(skip)]
     pace: PaceAccountView,
 }
 
+/// Whether a boolean is false, to omit default flags from the wire.
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Returns whether an account is a Claude subscription subject to the owner reserve.
 ///
 /// The reserve applies only when the source opts in with `owner_reserve = true`, i.e.
-/// when the owner's own sessions share the subscription with agents.
+/// when the owner's own sessions share the subscription with agents. An
+/// observe-only source is never shared with agents, so it never carries a reserve.
 fn claude_subscription(config: &QuotaConfig, account: &AccountId) -> bool {
     config.sources.iter().any(|source| {
         // GLM and OpenCode Go also run through Claude Code with an Anthropic-style
         // API; only the Claude provider itself can carry the owner reserve.
-        &source.account == account && source.provider.as_str() == "claude" && source.owner_reserve
+        &source.account == account
+            && source.provider.as_str() == "claude"
+            && source.owner_reserve
+            && !source.observe_only
     })
 }
 
@@ -3202,11 +3389,14 @@ fn account_view(
     at: f64,
     model_filter: Option<&str>,
 ) -> Result<AccountView, &'static str> {
+    let observe_only = config.observe_only(account);
     let mut bindings = BTreeSet::new();
+    // A normal account drops the bindings of its observe-only aliases; an
+    // observe-only account keeps all of its own, for the owner's dashboard only.
     for source in config
         .sources
         .iter()
-        .filter(|source| &source.account == account)
+        .filter(|source| &source.account == account && (observe_only || !source.observe_only))
     {
         for model in &source.models {
             if model_filter.is_none_or(|wanted| wanted == model.id || wanted == model.lane()) {
@@ -3499,8 +3689,10 @@ fn account_view(
         latches,
         advice,
         advice_key,
+        observe_only,
         pace: PaceAccountView {
             account: account.as_str().to_owned(),
+            observe_only,
             windows: pace_windows,
             bindings: pace_bindings,
         },
@@ -3536,8 +3728,9 @@ impl Engine {
     /// Builds the account-free capacity order from one snapshot and the same configuration.
     fn capacity_at(&self, model_filter: Option<&str>, at: f64) -> Result<Value, &'static str> {
         let settings = self.settings.lock().map_err(|_| "internal_error")?;
+        let config = settings.config.agent_config();
         if let Some(wanted) = model_filter
-            && !settings.config.sources.iter().any(|source| {
+            && !config.sources.iter().any(|source| {
                 source
                     .models
                     .iter()
@@ -3546,9 +3739,11 @@ impl Engine {
         {
             return Err("unknown_model");
         }
-        let snapshot = self.snapshot_locked(&settings, &[], model_filter, at)?;
-        let view =
-            crate::capacity::rank(&settings.config, snapshot, at).map_err(|_| "internal_error")?;
+        let mut snapshot = self.snapshot_locked(&settings, &[], model_filter, at)?;
+        if let Some(accounts) = snapshot["accounts"].as_array_mut() {
+            accounts.retain(|account| account["observe_only"] != true);
+        }
+        let view = crate::capacity::rank(&config, snapshot, at).map_err(|_| "internal_error")?;
         serde_json::to_value(view).map_err(|_| "internal_error")
     }
 
@@ -3572,11 +3767,9 @@ impl Engine {
         let mut collected = self.collect_locked(&settings, accounts, model_filter, at)?;
         collected.apply_priority(at);
         let paces: Vec<&PaceAccountView> = collected.views.iter().map(|view| &view.pace).collect();
-        let capacity = pace_view::rank(
-            &settings.config,
-            &paces,
-            collected.meta(self, &settings, at),
-        );
+        // Observe-only accounts are listed for the owner but kept out of the order.
+        let (agent, meta) = collected.agent_paces(self, &settings, at);
+        let capacity = pace_view::rank(&settings.config.agent_config(), &agent, meta);
         Ok(
             json!({"schema_version":pace::SCHEMA_VERSION,"pace_policy_version":pace::POLICY_VERSION,
             "source_epoch":self.source_epoch,"revision":collected.revision,
@@ -3597,14 +3790,21 @@ impl Engine {
     /// Builds the pace capacity order at one explicit evaluation clock.
     fn pace_capacity_at(&self, model_filter: Option<&str>, at: f64) -> Result<Value, &'static str> {
         let settings = self.settings.lock().map_err(|_| "internal_error")?;
+        let config = settings.config.agent_config();
+        if let Some(wanted) = model_filter
+            && !config.sources.iter().any(|source| {
+                source
+                    .models
+                    .iter()
+                    .any(|model| wanted == model.id || wanted == model.lane())
+            })
+        {
+            return Err("unknown_model");
+        }
         let mut collected = self.collect_locked(&settings, &[], model_filter, at)?;
         collected.apply_priority(at);
-        let paces: Vec<&PaceAccountView> = collected.views.iter().map(|view| &view.pace).collect();
-        let capacity = pace_view::rank(
-            &settings.config,
-            &paces,
-            collected.meta(self, &settings, at),
-        );
+        let (paces, meta) = collected.agent_paces(self, &settings, at);
+        let capacity = pace_view::rank(&config, &paces, meta);
         serde_json::to_value(capacity).map_err(|_| "internal_error")
     }
 
@@ -3755,6 +3955,24 @@ struct Collected {
     rules: Vec<priority::Rule>,
 }
 
+/// Collection coverage as agents see it. A `partial` state caused only by
+/// unobserved observe-only accounts does not concern agents and reads `complete`;
+/// any other state, or an unobserved account they can use, is unchanged.
+fn agent_coverage<'a>(coverage: &'a str, unobserved: &[Value], hidden: &BTreeSet<&str>) -> &'a str {
+    if coverage == "partial"
+        && !unobserved.is_empty()
+        && unobserved.iter().all(|entry| {
+            entry["account"]
+                .as_str()
+                .is_some_and(|a| hidden.contains(a))
+        })
+    {
+        "complete"
+    } else {
+        coverage
+    }
+}
+
 impl Collected {
     /// Applies the owner rules active at `at` to every binding decision.
     fn apply_priority(&mut self, at: f64) {
@@ -3768,6 +3986,31 @@ impl Collected {
                 pace::apply_priority(&mut binding.decision, rule.as_ref());
             }
         }
+    }
+
+    /// Pace views and producer facts as agents see them: observe-only accounts are
+    /// left out, including their effect on coverage and the re-evaluation bound.
+    fn agent_paces(
+        &self,
+        engine: &Engine,
+        settings: &Settings,
+        at: f64,
+    ) -> (Vec<&PaceAccountView>, pace_view::Meta) {
+        let hidden: BTreeSet<&str> = self
+            .views
+            .iter()
+            .filter(|view| view.observe_only)
+            .map(|view| view.pace.account.as_str())
+            .collect();
+        let paces: Vec<&PaceAccountView> = self
+            .views
+            .iter()
+            .filter(|view| !view.observe_only)
+            .map(|view| &view.pace)
+            .collect();
+        let mut meta = self.meta(engine, settings, at);
+        meta.coverage = agent_coverage(&meta.coverage, &self.unobserved, &hidden).to_owned();
+        (paces, meta)
     }
 
     /// Producer facts of a pace result built from these views.

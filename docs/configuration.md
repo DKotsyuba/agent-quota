@@ -78,6 +78,57 @@ fixed by pace policy version 1 and have no configuration keys. A source is a
 Claude subscription for the reserve when its harness is `claude-code` or its
 `auth_family` is `anthropic`; all bindings of that account share the reserve.
 
+## Observe-only sources
+
+`observe_only = true` on a `[[sources]]` entry (default `false`) is for a
+subscription the owner wants to watch without offering it to agents, for example
+the owner's own Claude Code subscription. Quota collects it exactly like any
+other source, and it appears with `"observe_only": true` in `snapshot` and
+`pace_snapshot` for the dashboard. Agents and Agent Run never see it:
+
+- absent from `capacity`, `pace_capacity` and the UserPromptSubmit hook lines;
+- never a priority target: `priority_list` omits a provider offered only by
+  observe-only sources and `priority_set` answers `unknown_provider`;
+- no owner reserve, even with `owner_reserve = true`, since agents do not share it.
+
+The flag is per account: every source of the account must set it. Use a distinct
+provider label, such as `claude-owner` rather than `claude`. If an observe-only
+source does share a provider name with normal sources, only the normal accounts
+decide that provider's order, reserve and priority. See [the API](api.md).
+
+```toml
+# The owner's personal Claude Code subscription, collected as the OS user
+# agent-claude by the owner-collect launcher (docs/linux-owner-collection.md).
+# Shown in the dashboard with observe_only = true; never offered to agents.
+[[sources]]
+account = "owner-claude-personal"
+provider = "claude-owner"        # keep distinct from the agents' "claude"
+auth_family = "anthropic"
+credential = "native:claude-code" # OPERATOR: the login reference of agent-claude
+native_directory = "/ABSOLUTE/PATH/TO/AGENT-CLAUDE-LOGIN"   # OPERATOR: placeholder
+observe_only = true
+execution = "external"           # the probe runs as agent-claude
+models = [{ id = "replace-with-configured-model" }]
+
+[sources.harness]
+id = "claude-code"
+binary = "/ABSOLUTE/PATH/TO/CLAUDE"                         # OPERATOR: placeholder
+# home = "/HOME/OF/agent-claude/.claude"                    # OPERATOR: for a named login
+# refresh_oauth = true
+
+[sources.collector]
+command = "/bin/bash"
+args = ["/ABSOLUTE/PRIVATE/PARENT/quota-assets/collectors/claude.sh"]   # OPERATOR: placeholder
+source = "claude-oauth-usage"
+timeout_seconds = 30
+```
+
+The credential reference, login and harness paths are placeholders: replace
+them with the paths of the `agent-claude` account, and prepare one
+`/etc/agent-quota/probes/<instance>.env` launcher instance for this source as
+described in [owner collection](linux-owner-collection.md). The service does not
+read that user's credential store.
+
 ## Owner priority
 
 Runtime provider rules (a factor in 0.5–3.0 or "do not use") are stored in the

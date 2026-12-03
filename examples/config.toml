@@ -70,6 +70,30 @@ timeout_seconds = 30
 # args = ["/ABSOLUTE/PRIVATE/PARENT/quota-assets/collectors/claude-redeem.sh"]
 # instance = "LAUNCHER-INSTANCE"
 
+# The owner's personal Claude Code subscription, collected as OS user agent-claude by the
+# owner-collect launcher. Collected and shown in the dashboard (observe_only = true),
+# but never offered to agents: no capacity, hook or priority target, no owner reserve.
+# OPERATOR: replace every placeholder path and the credential reference.
+# [[sources]]
+# account = "owner-claude-personal"
+# provider = "claude-owner"        # keep distinct from the agents' "claude"
+# auth_family = "anthropic"
+# credential = "native:claude-code"
+# native_directory = "/ABSOLUTE/PATH/TO/AGENT-CLAUDE-LOGIN"
+# observe_only = true
+# execution = "external"
+# models = [{ id = "replace-with-configured-model" }]
+#
+# [sources.harness]
+# id = "claude-code"
+# binary = "/ABSOLUTE/PATH/TO/CLAUDE"
+#
+# [sources.collector]
+# command = "/bin/bash"
+# args = ["/ABSOLUTE/PRIVATE/PARENT/quota-assets/collectors/claude.sh"]
+# source = "claude-oauth-usage"
+# timeout_seconds = 30
+
 # Optional capacity ranking weights (defaults 1.0; see docs/configuration.md):
 # put `priority_multiplier = 2.0` inside a [[sources]] entry for an account weight, and
 # [providers.codex]

@@ -131,6 +131,20 @@ observation or configuration change:
   freshness or immunity from later observations.
 - `{"kind":"unknown"}` accompanies an unknown state and grants no decision.
 
+An account whose sources are all configured with
+[`observe_only = true`](configuration.md#observe-only-sources) (added in 0.4.9)
+carries `"observe_only": true` in the `accounts` of `snapshot` and
+`pace_snapshot`. The field is omitted for every other account. Such an account is
+collected and published for the owner's dashboard only: it is absent from
+`capacity`, `pace_capacity` and the `capacity` projection of `pace_snapshot`,
+never reaches the UserPromptSubmit hook, is not a priority target
+(`priority_set` answers `unknown_provider` for a provider offered only by
+observe-only sources, and `priority_list` omits it), and its
+[owner reserve](#bindings-reserve-and-order) is never applied. A model named only
+by observe-only sources is `unknown_model` in the capacity reads. Under a
+provider name shared with normal sources, only the normal accounts decide that
+provider's order. A client serving agents must ignore `observe_only` accounts.
+
 Consumers must request a fresh snapshot for each new decision and after a
 local selection retry. Immediately before local admission, they must reject a
 clock earlier than `evaluated_at` and require `now < at` for `until`; an expired
@@ -240,7 +254,10 @@ The ranking is agent-run's former provider capacity order, now owned by Quota:
 - `coverage.incomplete` is true when collection coverage is not `complete` or
   any eligible lane is unknown or its weighted priority overflows.
 
-No account, pool, credential or source-command identity is returned. The
+[Observe-only](#pace-reads) accounts take no part in this order: a provider
+offered only by observe-only sources is absent, and a model named only by them
+is `unknown_model`. No account, pool, credential or source-command identity is
+returned. The
 order is quota-only: account enablement, cooldowns, pins and active-attempt
 limits are agent-run admission state and are not applied. Like the snapshot,
 the result is an estimate at `evaluated_at`, not a reservation; a client must
@@ -255,7 +272,9 @@ a service older than these methods answers `unsupported_method`. They use the
 scope, byte limits and safe errors of `snapshot` and `capacity` respectively,
 and evaluate one store read, configuration revision and clock per response. The
 existing `snapshot` (schema 2) and `capacity` (schema 1) fields, order, scores and
-credit meanings are unchanged. Consumers must validate the versions, required
+credit meanings are unchanged. [Observe-only](configuration.md#observe-only-sources)
+accounts appear in `pace_snapshot.accounts` with `observe_only: true` and in
+neither `pace_snapshot.capacity` nor `pace_capacity`. Consumers must validate the versions, required
 fields, enum values, finite numbers and timestamps they use and treat an unknown
 version or unsupported method as unavailable pace, never as capacity.
 
