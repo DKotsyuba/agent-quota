@@ -80,6 +80,9 @@ pub(crate) struct BindingView {
     pub governing_windows: Vec<WindowRef>,
     /// The window that decided the state, or null without governing windows.
     pub binding_window: Option<WindowRef>,
+    /// The burn window with the highest score that a steady `binding_window`
+    /// holds, or null when a burn window binds or none burns.
+    pub suppressed_burn_window: Option<WindowRef>,
     #[serde(flatten)]
     pub decision: Decision,
     /// `fresh`, `stale` or `missing`.
@@ -841,7 +844,10 @@ mod tests {
                         .collect();
                     pace::owner_reserve(&weekly)
                 });
-                let (decision, binding) = pace::decide(&governing, reserve);
+                let (decision, selection) = pace::decide(&governing, reserve);
+                let reference = |selected: Option<usize>| {
+                    selected.map(|selected| windows[index[selected]].reference())
+                };
                 BindingView {
                     provider: provider.into(),
                     model: (*model).into(),
@@ -850,11 +856,12 @@ mod tests {
                         .iter()
                         .map(|index| windows[*index].reference())
                         .collect(),
-                    binding_window: binding.map(|binding| windows[index[binding]].reference()),
+                    binding_window: reference(selection.binding),
+                    suppressed_burn_window: reference(selection.suppressed_burn),
                     decision,
                     evidence: "fresh",
                     newest_observed_at: Some(NOW - 60.0),
-                    binding_index: binding.map(|binding| index[binding]),
+                    binding_index: selection.binding.map(|binding| index[binding]),
                     governing_index: index,
                 }
             })
@@ -1217,5 +1224,72 @@ mod tests {
         assert_eq!(approx(156.0 * HOUR), "~6d 12h");
         assert_eq!(approx(21.0 * 24.0 * HOUR), "~3w");
         assert_eq!(approx(10.0), "~1m");
+    }
+
+    /// Owner case 10: with the 5h burn held by a steady week, the capacity order
+    /// and the hook line use the week and its steady score, and the snapshot
+    /// binding names the held burn.
+    #[test]
+    fn hook_and_order_show_the_week_holding_the_five_hour_burn() {
+        let (config, accounts) = situation();
+        let mut burn = window("primary", "five_hour", 100.0, 4.0, None);
+        burn.pace = pace::evaluate(
+            &WindowInput {
+                window: "five_hour",
+                remaining_percent: Some(100.0),
+                reset_at: burn.reset_at,
+                observed_at: burn.observed_at,
+                valid_until: burn.valid_until,
+                prior: Some(PaceState::Burn),
+                ..Default::default()
+            },
+            NOW,
+        );
+        assert_eq!(burn.pace.pace_state, PaceState::Burn);
+        let glm = account(
+            "glm-acct",
+            "glm",
+            &["glm-5"],
+            vec![burn, window("primary", "seven_day", 98.0, 150.0, None)],
+            false,
+        );
+        let binding = &serde_json::to_value(&glm).unwrap()["bindings"][0];
+        assert_eq!(binding["pace_state"], "steady");
+        assert_eq!(binding["reason_code"], "on_pace");
+        assert_eq!(binding["base_score"], 1.0);
+        assert_eq!(binding["effective_score"], 1.0);
+        assert_eq!(binding["binding_window"]["window"], "seven_day");
+        assert_eq!(
+            binding["suppressed_burn_window"],
+            json!({"lane": "primary", "source": "fixture", "window": "five_hour"})
+        );
+        // A binding that is not held publishes null.
+        let unheld = serde_json::to_value(&accounts[1]).unwrap();
+        assert_eq!(unheld["bindings"][0]["suppressed_burn_window"], Value::Null);
+
+        let view = rank(&config, &[&glm], meta("complete"));
+        assert_eq!(view.providers.len(), 1);
+        let provider = &view.providers[0];
+        assert_eq!(
+            (provider.provider.as_str(), provider.score),
+            ("glm", Some(1.0))
+        );
+        assert_eq!(provider.pace_state, PaceState::Steady);
+        let model = &provider.models[0];
+        assert_eq!(model.binding_window.as_ref().unwrap().window, "seven_day");
+        assert_eq!(model.windows.len(), 2);
+        let block = hook_block(
+            serde_json::to_value(&view).unwrap(),
+            capacity::HOOK_DEFAULT_CHARS,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            block.text,
+            concat!(
+                "Quota update · provider capacity order by pace (highest first, resets UTC, choose within tier).\n",
+                "glm · 1.000 steady 7d 98% · reset 08.12 18:00 (~6d 6h)"
+            )
+        );
     }
 }

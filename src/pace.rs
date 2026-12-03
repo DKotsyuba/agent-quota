@@ -550,7 +550,7 @@ pub(crate) fn ingest_anchor(
     })
 }
 
-/// One governing window offered to [`binding_window`].
+/// One governing window offered to [`binding_selection`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Governing<'a> {
     /// Exact `(lane, source, window)` identity, used as the final tie-break.
@@ -574,52 +574,113 @@ fn reset_then_key(left: &Governing<'_>, right: &Governing<'_>) -> Ordering {
         .then_with(|| left.key.cmp(&right.key))
 }
 
-/// Selects the window that decides a binding, or `None` without governing windows.
+/// The windows a binding decision is derived from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Selection {
+    /// Index of the window that decides the binding, or `None` without windows.
+    pub binding: Option<usize>,
+    /// Index of the burn window with the highest score that the steady binding
+    /// window holds, or `None` when a burn window binds or none burns.
+    pub suppressed_burn: Option<usize>,
+}
+
+/// Returns whether `other` governs a longer cycle than `window`.
 ///
-/// Exhausted applies first, then unknown, then conserve (lowest score). If all
-/// windows are steady or burn, the highest burn score binds, or steady without
-/// burn. Ties use the earliest reset, then the exact window key.
-pub(crate) fn binding_window(windows: &[Governing<'_>]) -> Option<usize> {
-    for state in [PaceState::Exhausted, PaceState::Unknown] {
-        if let Some((index, _)) = windows
+/// The comparison is strict, so equal periods never block each other. An
+/// unknown period on either side counts as longer, to be conservative.
+fn longer_than(other: &Governing<'_>, window: &Governing<'_>) -> bool {
+    match (other.pace.period_seconds, window.pace.period_seconds) {
+        (Some(longer), Some(shorter)) => longer > shorter,
+        _ => true,
+    }
+}
+
+/// Returns whether the burn window at `index` may bind: every longer governing
+/// window burns too.
+fn burn_released(windows: &[Governing<'_>], index: usize) -> bool {
+    let window = &windows[index];
+    windows
+        .iter()
+        .filter(|other| longer_than(other, window))
+        .all(|other| other.pace.pace_state == PaceState::Burn)
+}
+
+/// Orders burn windows by highest score, then earliest reset and exact key.
+fn highest_burn(windows: &[Governing<'_>], left: usize, right: usize) -> Ordering {
+    let score = |window: &Governing<'_>| window.pace.base_score.unwrap_or(0.0);
+    score(&windows[right])
+        .total_cmp(&score(&windows[left]))
+        .then_with(|| reset_then_key(&windows[left], &windows[right]))
+}
+
+/// Selects the window that decides a binding and the burn window it holds.
+///
+/// Exhausted applies first, then unknown, then conserve (lowest score). A burn
+/// window binds only when every longer governing window burns too, and the
+/// highest burn score binds then. Otherwise the steady window with the earliest
+/// reset binds and holds the burn window with the highest score. Ties use the
+/// earliest reset, then the exact key.
+pub(crate) fn binding_selection(windows: &[Governing<'_>]) -> Selection {
+    let in_state = |state: PaceState| {
+        windows
             .iter()
             .enumerate()
-            .filter(|(_, window)| window.pace.pace_state == state)
-            .min_by(|(_, left), (_, right)| reset_then_key(left, right))
+            .filter(move |(_, window)| window.pace.pace_state == state)
+    };
+    for state in [PaceState::Exhausted, PaceState::Unknown] {
+        if let Some((index, _)) =
+            in_state(state).min_by(|(_, left), (_, right)| reset_then_key(left, right))
         {
-            return Some(index);
+            return Selection {
+                binding: Some(index),
+                suppressed_burn: None,
+            };
         }
     }
     let score = |window: &Governing<'_>| window.pace.base_score.unwrap_or(0.0);
-    if let Some((index, _)) = windows
-        .iter()
-        .enumerate()
-        .filter(|(_, window)| window.pace.pace_state == PaceState::Conserve)
-        .min_by(|(_, left), (_, right)| {
-            score(left)
-                .total_cmp(&score(right))
-                .then_with(|| reset_then_key(left, right))
-        })
-    {
-        return Some(index);
+    if let Some((index, _)) = in_state(PaceState::Conserve).min_by(|(_, left), (_, right)| {
+        score(left)
+            .total_cmp(&score(right))
+            .then_with(|| reset_then_key(left, right))
+    }) {
+        return Selection {
+            binding: Some(index),
+            suppressed_burn: None,
+        };
     }
-    if let Some((index, _)) = windows
+    let burning: Vec<usize> = in_state(PaceState::Burn).map(|(index, _)| index).collect();
+    // A burn window may bind only when every longer governing window burns too.
+    if let Some(index) = burning
         .iter()
-        .enumerate()
-        .filter(|(_, window)| window.pace.pace_state == PaceState::Burn)
-        .min_by(|(_, left), (_, right)| {
-            score(right)
-                .total_cmp(&score(left))
-                .then_with(|| reset_then_key(left, right))
-        })
+        .copied()
+        .filter(|index| burn_released(windows, *index))
+        .min_by(|left, right| highest_burn(windows, *left, *right))
     {
-        return Some(index);
+        return Selection {
+            binding: Some(index),
+            suppressed_burn: None,
+        };
     }
-    windows
+    let Some(binding) = windows
         .iter()
         .enumerate()
+        .filter(|(_, window)| window.pace.pace_state != PaceState::Burn)
         .min_by(|(_, left), (_, right)| reset_then_key(left, right))
         .map(|(index, _)| index)
+    else {
+        return Selection {
+            binding: None,
+            suppressed_burn: None,
+        };
+    };
+    // The held burn is the one that would have bound: the highest burn score.
+    Selection {
+        binding: Some(binding),
+        suppressed_burn: burning
+            .iter()
+            .copied()
+            .min_by(|left, right| highest_burn(windows, *left, *right)),
+    }
 }
 
 /// Claude owner reserve evidence of one subscription.
@@ -710,13 +771,13 @@ pub(crate) struct Decision {
 
 /// Aggregates governing windows and the optional owner reserve into one decision.
 ///
-/// Returns the decision and the index of its binding window.
+/// Returns the decision and the [`Selection`] of its binding window.
 pub(crate) fn decide(
     windows: &[Governing<'_>],
     reserve: Option<OwnerReserve>,
-) -> (Decision, Option<usize>) {
-    let binding = binding_window(windows);
-    let (state, reason, base) = match binding.map(|index| windows[index].pace) {
+) -> (Decision, Selection) {
+    let selection = binding_selection(windows);
+    let (state, reason, base) = match selection.binding.map(|index| windows[index].pace) {
         Some(pace) => (pace.pace_state, pace.reason_code, pace.base_score),
         None => (PaceState::Unknown, "missing_observation", None),
     };
@@ -755,7 +816,7 @@ pub(crate) fn decide(
             reserve,
             priority_expires_at: None,
         },
-        binding,
+        selection,
     )
 }
 
@@ -1103,7 +1164,10 @@ mod tests {
                 })
                 .collect();
             let (decision, index) = decide(&windows, None);
-            (decision, index.map(|index| windows[index].key.2.to_owned()))
+            (
+                decision,
+                index.binding.map(|index| windows[index].key.2.to_owned()),
+            )
         };
         let (decision, bound) = governing(&[("p", "five_hour", &five), ("p", "seven_day", &week)]);
         assert_eq!(decision.pace_state, PaceState::Burn);
@@ -1241,5 +1305,264 @@ mod tests {
         );
         assert_eq!(held.prior_for(Some(later + 1.0), Some(reset)), None);
         assert_eq!(held.prior_for(Some(later), Some(reset + 1.0)), None);
+    }
+
+    /// One governing window with its evaluated pace.
+    struct Held<'a> {
+        name: &'a str,
+        reset: Option<f64>,
+        pace: WindowPace,
+    }
+
+    impl<'a> Held<'a> {
+        /// Evaluates the pace of `value`, whose window name is `name`.
+        fn new(name: &'a str, value: &WindowInput<'_>) -> Self {
+            Self {
+                name,
+                reset: value.reset_at,
+                pace: evaluate(value, NOW),
+            }
+        }
+
+        /// The governing window offered to [`decide`].
+        fn governing(&self) -> Governing<'_> {
+            Governing {
+                key: ("p", "src", self.name),
+                reset_at: self.reset,
+                pace: &self.pace,
+            }
+        }
+    }
+
+    /// A `name` window with `remaining`, `hours` to reset and an optional prior state.
+    fn governed(name: &str, remaining: f64, hours: f64, prior: Option<PaceState>) -> Held<'_> {
+        let mut value = input(name, remaining, hours);
+        value.prior = prior;
+        Held::new(name, &value)
+    }
+
+    /// Decides over `windows`: the decision with the bound and the held window names.
+    fn decided<'a>(windows: &[Held<'a>]) -> (Decision, Option<&'a str>, Option<&'a str>) {
+        let governing: Vec<_> = windows.iter().map(Held::governing).collect();
+        let (decision, selection) = decide(&governing, None);
+        let name = |index: Option<usize>| index.map(|index| windows[index].name);
+        (
+            decision,
+            name(selection.binding),
+            name(selection.suppressed_burn),
+        )
+    }
+
+    /// The owner case: a full 5h window with 4h left and a 98% week with 150h left.
+    fn owner_case(prior: Option<PaceState>) -> Vec<Held<'static>> {
+        vec![
+            governed("five_hour", 100.0, 4.0, prior),
+            governed("seven_day", 98.0, 150.0, None),
+        ]
+    }
+
+    /// Owner case 1: a 5h burn does not beat a steady week. The week binds with
+    /// 1.0 and the 5h burn is reported as held, with or without a prior state.
+    #[test]
+    fn owner_case_holds_the_five_hour_burn_behind_the_week() {
+        let windows = owner_case(Some(PaceState::Burn));
+        assert_eq!(windows[0].pace.pace_state, PaceState::Burn);
+        close(windows[0].pace.pace_ratio, 1.25);
+        close(windows[0].pace.surplus_pp, 20.0);
+        assert_eq!(windows[1].pace.pace_state, PaceState::Steady);
+        close(windows[1].pace.pace_ratio, 1.098);
+        let (decision, bound, held) = decided(&windows);
+        assert_eq!(decision.pace_state, PaceState::Steady);
+        assert_eq!(decision.reason_code, "on_pace");
+        assert_eq!(decision.base_score, Some(1.0));
+        assert_eq!(decision.effective_score, Some(1.0));
+        assert_eq!((bound, held), (Some("seven_day"), Some("five_hour")));
+        // Without the prior state the same 5h balance is steady and nothing is held.
+        let windows = owner_case(None);
+        assert_eq!(windows[0].pace.pace_state, PaceState::Steady);
+        assert_eq!(
+            decided(&windows).2,
+            None,
+            "a steady shorter window is not a held burn"
+        );
+        // 3.5h left enters burn at ratio 1.43 (100 / 70) without a prior state; the week still binds.
+        let windows = [
+            governed("five_hour", 100.0, 3.5, None),
+            governed("seven_day", 98.0, 150.0, None),
+        ];
+        assert_eq!(windows[0].pace.pace_state, PaceState::Burn);
+        close(windows[0].pace.pace_ratio, 100.0 / 70.0);
+        let (decision, bound, held) = decided(&windows);
+        assert_eq!(decision.pace_state, PaceState::Steady);
+        assert_eq!(decision.base_score, Some(1.0));
+        assert_eq!((bound, held), (Some("seven_day"), Some("five_hour")));
+        // Codex names its windows by minutes: min300 and min10080.
+        let windows = [
+            governed("min300", 100.0, 3.5, None),
+            governed("min10080", 98.0, 150.0, None),
+        ];
+        assert_eq!(windows[0].pace.pace_state, PaceState::Burn);
+        assert_eq!(windows[1].pace.pace_state, PaceState::Steady);
+        let (decision, bound, held) = decided(&windows);
+        assert_eq!(decision.pace_state, PaceState::Steady);
+        assert_eq!((bound, held), (Some("min10080"), Some("min300")));
+    }
+
+    /// Owner case 2: every longer window burning keeps the highest burn score.
+    #[test]
+    fn five_hour_burn_binds_when_the_week_burns_too() {
+        let windows = [
+            governed("five_hour", 100.0, 1.0, None),
+            governed("seven_day", 60.0, 72.0, None),
+        ];
+        assert_eq!(windows[0].pace.pace_state, PaceState::Burn);
+        close(windows[0].pace.base_score, 3.4);
+        assert_eq!(windows[1].pace.pace_state, PaceState::Burn);
+        close(windows[1].pace.base_score, 1.229);
+        let (decision, bound, held) = decided(&windows);
+        assert_eq!(decision.pace_state, PaceState::Burn);
+        close(decision.base_score, 3.4);
+        assert_eq!((bound, held), (Some("five_hour"), None));
+    }
+
+    /// Owner case 3: a week in burn hold is still burn, so the 5h burn is allowed.
+    #[test]
+    fn week_in_burn_hold_allows_the_five_hour_burn() {
+        let week = governed("seven_day", 60.0, 84.0, Some(PaceState::Burn));
+        assert_eq!(week.pace.pace_state, PaceState::Burn);
+        assert_eq!(
+            governed("seven_day", 60.0, 84.0, None).pace.pace_state,
+            PaceState::Steady
+        );
+        let windows = [governed("five_hour", 100.0, 1.0, None), week];
+        let (decision, bound, held) = decided(&windows);
+        assert_eq!(decision.pace_state, PaceState::Burn);
+        close(decision.base_score, 3.4);
+        assert_eq!((bound, held), (Some("five_hour"), None));
+    }
+
+    /// Owner case 4: a conserving week still binds before any burn, without a held burn.
+    #[test]
+    fn conserving_week_still_binds() {
+        let windows = [
+            governed("five_hour", 100.0, 1.0, None),
+            governed("seven_day", 30.0, 100.0, None),
+        ];
+        assert_eq!(windows[0].pace.pace_state, PaceState::Burn);
+        assert_eq!(windows[1].pace.pace_state, PaceState::Conserve);
+        let (decision, bound, held) = decided(&windows);
+        assert_eq!(decision.pace_state, PaceState::Conserve);
+        assert_eq!((bound, held), (Some("seven_day"), None));
+    }
+
+    /// Owner case 5: OpenCode Go with 5h and 7d burning above a steady monthly
+    /// window, which binds; the 5h burn, the highest score, is reported as held.
+    #[test]
+    fn opencode_go_monthly_steady_holds_both_burns() {
+        let windows = [
+            governed("five_hour", 100.0, 1.0, None),
+            governed("seven_day", 100.0, 84.0, None),
+            governed("monthly", 60.0, 360.0, None),
+        ];
+        assert_eq!(windows[0].pace.pace_state, PaceState::Burn);
+        assert_eq!(windows[1].pace.pace_state, PaceState::Burn);
+        assert_eq!(windows[2].pace.pace_state, PaceState::Steady);
+        let (decision, bound, held) = decided(&windows);
+        assert_eq!(decision.pace_state, PaceState::Steady);
+        assert_eq!(decision.base_score, Some(1.0));
+        assert_eq!((bound, held), (Some("monthly"), Some("five_hour")));
+    }
+
+    /// Owner case 6: equal periods never block each other, so behavior is unchanged.
+    #[test]
+    fn equal_periods_never_block_each_other() {
+        // A steady shared 7d and a burning model-scoped 7d.
+        let steady = governed("seven_day", 98.0, 150.0, None);
+        let burn = Held::new("seven_day", &input("seven_day", 74.0, 48.0));
+        assert_eq!(steady.pace.period_seconds, burn.pace.period_seconds);
+        assert_eq!(burn.pace.pace_state, PaceState::Burn);
+        let (decision, bound, held) = decided(&[steady, burn]);
+        assert_eq!(decision.pace_state, PaceState::Burn);
+        close(decision.base_score, 2.136);
+        assert_eq!((bound, held), (Some("seven_day"), None));
+        // `five_hour` and Codex `min300` both last 18000 seconds.
+        let steady = governed("min300", 100.0, 4.5, None);
+        let burn = governed("five_hour", 100.0, 1.0, None);
+        assert_eq!(steady.pace.period_seconds, burn.pace.period_seconds);
+        assert_eq!(steady.pace.pace_state, PaceState::Steady);
+        let (decision, bound, held) = decided(&[steady, burn]);
+        assert_eq!(decision.pace_state, PaceState::Burn);
+        close(decision.base_score, 3.4);
+        assert_eq!((bound, held), (Some("five_hour"), None));
+    }
+
+    /// Owner case 7: the owner factor scales the held binding's steady score, and
+    /// an exclusion still blocks it.
+    #[test]
+    fn owner_priority_scales_the_held_steady_binding() {
+        let windows = owner_case(Some(PaceState::Burn));
+        let (mut decision, _, _) = decided(&windows);
+        apply_priority(
+            &mut decision,
+            Some(&PriorityRule {
+                multiplier: 2.0,
+                excluded: false,
+                expires_at: None,
+            }),
+        );
+        assert_eq!(decision.pace_state, PaceState::Steady);
+        assert_eq!(decision.effective_multiplier, 2.0);
+        assert_eq!(decision.effective_score, Some(2.0));
+        apply_priority(
+            &mut decision,
+            Some(&PriorityRule {
+                multiplier: 2.0,
+                excluded: true,
+                expires_at: None,
+            }),
+        );
+        assert_eq!(decision.eligibility, Eligibility::Blocked);
+        assert_eq!(decision.reason_code, "owner_excluded");
+        assert_eq!(decision.effective_score, None);
+    }
+
+    /// Owner case 8: `valid_until` is the earliest `state_until` of every governing
+    /// window, whichever window binds.
+    #[test]
+    fn valid_until_is_the_earliest_state_until() {
+        let mut five = input("five_hour", 100.0, 3.5);
+        five.valid_until = Some(NOW + 600.0);
+        let mut week = input("seven_day", 98.0, 150.0);
+        week.valid_until = Some(NOW + 2400.0);
+        let windows = [Held::new("five_hour", &five), Held::new("seven_day", &week)];
+        assert_eq!(windows[0].pace.state_until, Some(NOW + 600.0));
+        assert_eq!(windows[1].pace.state_until, Some(NOW + 2400.0));
+        let (decision, bound, _) = decided(&windows);
+        assert_eq!(bound, Some("seven_day"));
+        assert_eq!(decision.valid_until, Some(NOW + 600.0));
+        let reversed = [Held::new("seven_day", &week), Held::new("five_hour", &five)];
+        assert_eq!(decided(&reversed).0.valid_until, Some(NOW + 600.0));
+    }
+
+    /// Owner case 9: a steady window with an unknown period counts as longer and
+    /// blocks the burn.
+    #[test]
+    fn steady_window_with_unknown_period_blocks_burn() {
+        let idle = WindowInput {
+            window: "weekly_extra",
+            remaining_percent: Some(100.0),
+            observed_at: Some(NOW),
+            valid_until: Some(NOW + 900.0),
+            ..Default::default()
+        };
+        let idle = Held::new("weekly_extra", &idle);
+        assert_eq!(idle.pace.pace_state, PaceState::Steady);
+        assert_eq!(idle.pace.reason_code, "idle_window");
+        assert_eq!(idle.pace.period_seconds, None);
+        let windows = [governed("five_hour", 100.0, 1.0, None), idle];
+        assert_eq!(windows[0].pace.pace_state, PaceState::Burn);
+        let (decision, bound, held) = decided(&windows);
+        assert_eq!(decision.pace_state, PaceState::Steady);
+        assert_eq!((bound, held), (Some("weekly_extra"), Some("five_hour")));
     }
 }
