@@ -323,12 +323,15 @@ unknown period counts as longer. Burn therefore comes from the longest
 governing window: a burning 7d window binds when no monthly window governs the
 binding or the month burns too, and a monthly window close to its reset with a
 large surplus is `burn` above a steady week. When no burn window may bind, the
-steady window with the earliest reset binds and its state, reason and score
-apply, so a steady month holds a burning week, which the binding reports as
-`suppressed_burn_window`. A window shorter than 7 days never supplies burn, so
-a full 5h window is steady. Otherwise the highest burn score binds, or steady.
-Ties use the earliest reset, then the exact window key. The binding rule reads
-the hysteresis anchors and never writes them. An
+longest steady window binds and its state, reason and score apply, so a steady
+month holds a burning week, which the binding reports as
+`suppressed_burn_window`. Priority always comes from the larger window: a
+window shorter than 7 days never supplies burn, so a full 5h window is steady
+and the week decides a binding that has no monthly window, for the hook line
+and for the reset that an `until_reset` priority rule captures alike. A window
+with an unknown period counts as the longest. Otherwise the highest burn score
+binds, or steady. Ties use the earliest reset, then the exact window key. The
+binding rule reads the hysteresis anchors and never writes them. An
 [owner priority](#owner-priority) factor multiplies the binding window's score
 and remains the explicit way to use a binding whose weekly burn is held by a
 longer steady window. Accounts of

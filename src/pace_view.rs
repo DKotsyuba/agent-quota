@@ -962,7 +962,8 @@ mod tests {
         (config, accounts)
     }
 
-    /// The worked examples rank by pace and render the design's hook lines.
+    /// The worked examples rank by pace and render the design's hook lines. A
+    /// steady binding follows the longest window, so the codex line names its week.
     #[test]
     fn worked_examples_rank_and_render() {
         let (config, accounts) = situation();
@@ -993,7 +994,7 @@ mod tests {
             concat!(
                 "Quota update · provider capacity order by pace (highest first, resets UTC, choose within tier).\n",
                 "glm · 2.136 burn 7d 74% · reset 04.12 12:00 (~2d)\n",
-                "codex · 1.000 steady 5h 100% · reset 17:00 (~5h)\n",
+                "codex · 1.000 steady 7d 95% · reset 09.12 00:00 (~6d 12h)\n",
                 "claude · 0.656 conserve 7d 13% · reset 21:00 (~9h) · owner reserve 10% (3 pp headroom)\n",
                 "opencode-go · 0.511 conserve monthly 3% · reset 23.12 12:00 (~3w)"
             )

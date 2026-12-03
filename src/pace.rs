@@ -625,9 +625,9 @@ fn highest_burn(windows: &[Governing<'_>], left: usize, right: usize) -> Orderin
 ///
 /// Exhausted applies first, then unknown, then conserve (lowest score). A burn
 /// window binds only when every longer governing window burns too, and the
-/// highest burn score binds then. Otherwise the steady window with the earliest
-/// reset binds and holds the burn window with the highest score. Ties use the
-/// earliest reset, then the exact key.
+/// highest burn score binds then. Otherwise the longest steady window binds
+/// (earliest reset among equal periods) and holds the burn window with the
+/// highest score. Ties use the earliest reset, then the exact key.
 pub(crate) fn binding_selection(windows: &[Governing<'_>]) -> Selection {
     let in_state = |state: PaceState| {
         windows
@@ -673,7 +673,15 @@ pub(crate) fn binding_selection(windows: &[Governing<'_>]) -> Selection {
         .iter()
         .enumerate()
         .filter(|(_, window)| window.pace.pace_state != PaceState::Burn)
-        .min_by(|(_, left), (_, right)| reset_then_key(left, right))
+        // The longest window decides a steady binding (owner: priority always comes
+        // from the larger window); ties use the earliest reset.
+        .min_by(|(_, left), (_, right)| {
+            let period =
+                |window: &Governing<'_>| window.pace.period_seconds.unwrap_or(f64::INFINITY);
+            period(right)
+                .total_cmp(&period(left))
+                .then_with(|| reset_then_key(left, right))
+        })
         .map(|(index, _)| index)
     else {
         return Selection {
@@ -1391,7 +1399,9 @@ mod tests {
     /// Owner case 1: a weekly burn does not beat a steady month. The month binds
     /// with 1.0 and the weekly burn is reported as held, with or without a prior
     /// state. The owner's 5h window never burns: the same surplus stays steady,
-    /// so a steady short window is never a held burn.
+    /// so a steady short window is never a held burn, and with both windows
+    /// steady the week decides the binding: priority always comes from the
+    /// larger window, never from the one that resets first.
     #[test]
     fn owner_case_holds_the_weekly_burn_behind_the_month() {
         let windows = owner_case_weekly(Some(PaceState::Burn));
@@ -1429,14 +1439,16 @@ mod tests {
             close(windows[0].pace.pace_ratio, 1.25);
             close(windows[0].pace.surplus_pp, 20.0);
             close(windows[0].pace.base_score, 1.0);
-            let (decision, _, held) = decided(&windows);
+            let (decision, bound, held) = decided(&windows);
             assert_eq!(decision.pace_state, PaceState::Steady);
             assert_eq!(decision.reason_code, "on_pace");
             assert_eq!(decision.base_score, Some(1.0));
+            assert_eq!(bound, Some("seven_day"), "the larger window binds");
             assert_eq!(held, None, "a steady short window is not a held burn");
         }
         // 3.5h left enters burn at ratio 1.43 (100 / 70) on a weekly window; 5h
-        // stays steady. Both windows are steady, so the earlier 5h reset binds.
+        // stays steady. Both windows are steady and the week binds, although the
+        // 5h window resets first.
         let short = governed("five_hour", 100.0, 3.5, None);
         close(short.pace.pace_ratio, 100.0 / 70.0);
         assert_eq!(short.pace.pace_state, PaceState::Steady);
@@ -1445,8 +1457,8 @@ mod tests {
         let (decision, bound, held) = decided(&windows);
         assert_eq!(decision.pace_state, PaceState::Steady);
         assert_eq!(decision.base_score, Some(1.0));
-        assert_eq!((bound, held), (Some("five_hour"), None));
-        // Codex `min300` never burns either.
+        assert_eq!((bound, held), (Some("seven_day"), None));
+        // Codex `min300` never burns either, and `min10080` binds over it.
         let windows = [
             governed("min300", 100.0, 3.5, None),
             governed("min10080", 98.0, 150.0, None),
@@ -1455,7 +1467,7 @@ mod tests {
         assert_eq!(windows[1].pace.pace_state, PaceState::Steady);
         let (decision, bound, held) = decided(&windows);
         assert_eq!(decision.pace_state, PaceState::Steady);
-        assert_eq!((bound, held), (Some("min300"), None));
+        assert_eq!((bound, held), (Some("min10080"), None));
     }
 
     /// Owner case 2: every longer window burning keeps the highest burn score.
@@ -1520,8 +1532,8 @@ mod tests {
 
     /// Owner case 5: OpenCode Go with a burning 7d above a steady monthly
     /// window, which binds and holds the weekly burn. A surplus 5h window is
-    /// steady: it resets first and binds with the same 1.0, and the held burn
-    /// stays the weekly one.
+    /// steady and, as the shorter window, never takes the binding from the
+    /// month although it resets first; the held burn stays the weekly one.
     #[test]
     fn opencode_go_monthly_steady_holds_the_weekly_burn() {
         let windows = [
@@ -1548,7 +1560,7 @@ mod tests {
         assert_eq!(decision.pace_state, PaceState::Steady);
         assert_eq!(decision.reason_code, "on_pace");
         assert_eq!(decision.base_score, Some(1.0));
-        assert_eq!((bound, held), (Some("five_hour"), Some("seven_day")));
+        assert_eq!((bound, held), (Some("monthly"), Some("seven_day")));
     }
 
     /// Owner case 6: equal periods never block each other, so behavior is unchanged.
@@ -1634,17 +1646,18 @@ mod tests {
     }
 
     /// Owner case 9: a steady window with an unknown period counts as longer and
-    /// blocks the weekly burn.
+    /// blocks the weekly burn, and as the longest steady window it decides the
+    /// binding over a steady month.
     #[test]
     fn steady_window_with_unknown_period_blocks_burn() {
-        let idle = WindowInput {
+        let fresh = WindowInput {
             window: "weekly_extra",
             remaining_percent: Some(100.0),
             observed_at: Some(NOW),
             valid_until: Some(NOW + 900.0),
             ..Default::default()
         };
-        let idle = Held::new("weekly_extra", &idle);
+        let idle = Held::new("weekly_extra", &fresh);
         assert_eq!(idle.pace.pace_state, PaceState::Steady);
         assert_eq!(idle.pace.reason_code, "idle_window");
         assert_eq!(idle.pace.period_seconds, None);
@@ -1653,11 +1666,22 @@ mod tests {
         let (decision, bound, held) = decided(&windows);
         assert_eq!(decision.pace_state, PaceState::Steady);
         assert_eq!((bound, held), (Some("weekly_extra"), Some("seven_day")));
+        // An unknown period counts as the longest: the idle window also decides
+        // a steady binding over a steady month.
+        let windows = [
+            governed("seven_day", 100.0, 84.0, None),
+            governed("monthly", 98.0, 640.0, None),
+            Held::new("weekly_extra", &fresh),
+        ];
+        let (decision, bound, held) = decided(&windows);
+        assert_eq!(decision.pace_state, PaceState::Steady);
+        assert_eq!((bound, held), (Some("weekly_extra"), Some("seven_day")));
     }
 
     /// A full 5h window with 1h left has ratio 5 and surplus 80 pp, yet it never
     /// burns: it stays steady beside a steady week, with or without a prior burn
-    /// state, and the binding is steady.
+    /// state, and the binding is steady with the week, the larger window, even
+    /// though the 5h window resets first.
     #[test]
     fn five_hour_full_with_an_hour_left_stays_steady() {
         for prior in [None, Some(PaceState::Burn)] {
@@ -1680,7 +1704,7 @@ mod tests {
         assert_eq!(decision.reason_code, "on_pace");
         assert_eq!(decision.eligibility, Eligibility::Eligible);
         assert_eq!(decision.effective_score, Some(1.0));
-        assert_eq!((bound, held), (Some("five_hour"), None));
+        assert_eq!((bound, held), (Some("seven_day"), None));
     }
 
     /// A weekly window with a large surplus close to its reset burns and binds

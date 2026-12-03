@@ -1978,9 +1978,9 @@ instance = "fixture-instance"
     }
 
     /// A 5h window with surplus never burns: it stays steady and so does its
-    /// provider. A weekly burn is held behind a steady monthly window, which
-    /// binds with 1.0 while the snapshot names the held burn until the month
-    /// burns too.
+    /// provider, whose steady binding follows the week, the larger window. A
+    /// weekly burn is held behind a steady monthly window, which binds with 1.0
+    /// while the snapshot names the held burn until the month burns too.
     #[test]
     fn pace_reads_hold_a_shorter_burn_behind_a_longer_steady_window() {
         let (_root, engine) = pace_engine();
@@ -2022,7 +2022,7 @@ instance = "fixture-instance"
         assert_eq!(opus["reason_code"], "on_pace");
         assert_eq!(opus["base_score"], 1.0);
         assert_eq!(opus["effective_score"], 1.0);
-        assert_eq!(opus["binding_window"]["window"], "five_hour");
+        assert_eq!(opus["binding_window"]["window"], "seven_day");
         assert_eq!(opus["suppressed_burn_window"], Value::Null);
         let capacity = engine.pace_capacity_at(None, PACE_NOW).unwrap();
         assert_eq!(capacity["providers"][0]["provider"], "claude");
@@ -2030,7 +2030,11 @@ instance = "fixture-instance"
         assert_eq!(capacity["providers"][0]["pace_state"], "steady");
         assert_eq!(
             capacity["providers"][0]["models"][0]["binding_window"]["window"],
-            "five_hour"
+            "seven_day"
+        );
+        assert_eq!(
+            capacity["providers"][0]["models"][0]["binding_window"]["label"],
+            "7d"
         );
 
         // OpenCode Go: a full 7d window with 84h left burns; the month at 60%
@@ -2344,6 +2348,77 @@ instance = "fixture-instance"
             ),
             Err("reset_unavailable")
         );
+    }
+
+    /// A priority rule with `until_reset` on a steady 5h and 7d binding captures
+    /// the weekly reset: the larger steady window decides the binding, although
+    /// the 5h window resets first.
+    #[test]
+    fn priority_until_reset_on_a_steady_short_and_weekly_binding_takes_the_week() {
+        let (root, engine) = pace_engine();
+        let path = root.path().join("config.toml");
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str("[priority]\nwriter_uids = [1000]\n");
+        std::fs::write(&path, text).unwrap();
+        // A full 5h window with 1h left stays steady beside a steady week at 98%
+        // with 150h left.
+        const ALL: &[&str] = &["opus", "sonnet", "fable"];
+        let week = PACE_NOW + 150.0 * 3600.0;
+        let steady = [
+            (
+                "primary",
+                "five_hour",
+                ALL,
+                100.0,
+                Some(PACE_NOW + 1.0 * 3600.0),
+            ),
+            ("secondary", "seven_day", ALL, 98.0, Some(week)),
+        ];
+        pace_record(&engine, "claude-acct", &steady, json!({}), PACE_NOW);
+        let snapshot = engine
+            .pace_snapshot_at(&["claude-acct".into()], None, PACE_NOW)
+            .unwrap();
+        assert_eq!(
+            pace_binding_of(&snapshot, "opus")["binding_window"]["window"],
+            "seven_day"
+        );
+        // The listed deadline is the weekly reset, not the 5h reset an hour away.
+        let list = engine.priority_list_at(Some(OWNER), PACE_NOW).unwrap();
+        let claude = list["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|provider| provider["provider"] == "claude")
+            .unwrap();
+        assert_eq!(claude["until_reset_at"], week);
+        let applied = engine
+            .priority_change_at(
+                change("claude", Some((Some(2.0), None, "until_reset")), 0, ID1),
+                Some(OWNER),
+                PACE_NOW,
+            )
+            .unwrap();
+        assert_eq!(applied["rule"]["expires_at"], week);
+        // Two hours later the 5h window is in a new cycle and the week is the
+        // same: the rule is still active and ends with the week.
+        let later = PACE_NOW + 2.0 * 3600.0;
+        let next = [
+            (
+                "primary",
+                "five_hour",
+                ALL,
+                100.0,
+                Some(later + 4.0 * 3600.0),
+            ),
+            ("secondary", "seven_day", ALL, 98.0, Some(week)),
+        ];
+        pace_record(&engine, "claude-acct", &next, json!({}), later);
+        let capacity = engine.pace_capacity_at(None, later).unwrap();
+        assert_eq!(capacity["providers"][0]["provider"], "claude");
+        let opus = &capacity["providers"][0]["models"][0];
+        assert_eq!(opus["effective_multiplier"], 2.0);
+        assert_eq!(opus["effective_score"], 2.0);
+        assert_eq!(opus["priority_expires_at"], week);
     }
 
     /// Compare-and-set, idempotent replay, clear and the paginated audit.
