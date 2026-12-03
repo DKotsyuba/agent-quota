@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.5
+
+- The Claude owner reserve is opt-in per source (`owner_reserve = true`), off by default: agents use a separate subscription from the owner.
+- Model-scoped windows are capped by the shared window when memberships use native model ids (live Claude naming).
+
 ## 0.4.4
 
 - Recognize idle quota windows, pace Claude shared weekly quota above the owner reserve, and cap model windows by their shared allowance.

@@ -139,6 +139,11 @@ pub struct SourceConfig {
     pub native_directory: Option<PathBuf>,
     /// Native lane definitions; empty declarations retain the original no-model behavior.
     pub models: Vec<ModelConfig>,
+    /// Keep the owner reserve of the shared weekly window away from agents.
+    ///
+    /// Only meaningful when the owner's own sessions share this subscription; off by default.
+    #[serde(default)]
+    pub owner_reserve: bool,
     /// Quota acquisition mode; omitted means executable collection.
     #[serde(default)]
     pub limits_source: LimitsSource,

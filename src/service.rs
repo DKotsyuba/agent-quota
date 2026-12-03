@@ -1481,7 +1481,7 @@ instance = "fixture-instance"
         let root = tempfile::tempdir().unwrap();
         std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let config_path = root.path().join("config.toml");
-        let claude = "[[sources]]\naccount = \"claude-acct\"\nprovider = \"claude\"\nauth_family = \"anthropic\"\ncredential = \"native:claude-code\"\nnative_directory = \"/synthetic\"\nmodels = [{ id = \"opus\" }, { id = \"sonnet\" }, { id = \"fable\" }]\n[sources.harness]\nid = \"claude-code\"\nbinary = \"/bin/true\"\n[sources.collector]\ncommand = \"/bin/true\"\nsource = \"fixture-source\"\n";
+        let claude = "[[sources]]\naccount = \"claude-acct\"\nprovider = \"claude\"\nauth_family = \"anthropic\"\ncredential = \"native:claude-code\"\nnative_directory = \"/synthetic\"\nowner_reserve = true\nmodels = [{ id = \"opus\" }, { id = \"sonnet\" }, { id = \"fable\" }]\n[sources.harness]\nid = \"claude-code\"\nbinary = \"/bin/true\"\n[sources.collector]\ncommand = \"/bin/true\"\nsource = \"fixture-source\"\n";
         let opencode = "[[sources]]\naccount = \"oc-acct\"\nprovider = \"opencode-go\"\nauth_family = \"openai\"\ncredential = \"native:codex\"\nnative_directory = \"/synthetic\"\npriority_multiplier = 3.0\nmodels = [{ id = \"kimi\" }]\n[sources.harness]\nid = \"codex\"\nbinary = \"/bin/true\"\n[sources.collector]\ncommand = \"/bin/true\"\nsource = \"fixture-source\"\n";
         std::fs::write(&config_path, [claude, opencode].concat()).unwrap();
         let engine = Engine::open(&root.path().join("home"), &config_path).unwrap();
@@ -2153,11 +2153,14 @@ struct AccountView {
 }
 
 /// Returns whether an account is a Claude subscription subject to the owner reserve.
+///
+/// The reserve applies only when the source opts in with `owner_reserve = true`, i.e.
+/// when the owner's own sessions share the subscription with agents.
 fn claude_subscription(config: &QuotaConfig, account: &AccountId) -> bool {
     config.sources.iter().any(|source| {
         // GLM and OpenCode Go also run through Claude Code with an Anthropic-style
-        // API; only the Claude provider itself carries the owner reserve.
-        &source.account == account && source.provider.as_str() == "claude"
+        // API; only the Claude provider itself can carry the owner reserve.
+        &source.account == account && source.provider.as_str() == "claude" && source.owner_reserve
     })
 }
 
