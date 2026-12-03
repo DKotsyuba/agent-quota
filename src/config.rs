@@ -59,12 +59,13 @@ pub struct QuotaConfig {
     pub priority: PriorityConfig,
 }
 
-/// Grants for the owner priority write methods `priority_set` and `priority_clear`.
+/// Grants for every owner-setting write method: `priority_set`, `priority_clear`
+/// and the plan methods `plan_set` and `plan_clear`. One list governs them all.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PriorityConfig {
-    /// Peer UIDs allowed to change priority rules; empty by default. The service
-    /// UID is not implied. A listed UID must also be able to connect (service UID
+    /// Peer UIDs allowed to change owner settings (priority rules and plan
+    /// prices); empty by default. The service UID is not implied. A listed UID must also be able to connect (service UID
     /// or `serve --allow-uid`). At most 64 entries.
     #[serde(default)]
     pub writer_uids: Vec<u32>,

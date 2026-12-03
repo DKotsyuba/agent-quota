@@ -13,6 +13,7 @@ mod hook;
 mod ipc;
 mod pace;
 mod pace_view;
+mod plan;
 mod priority;
 mod process;
 mod quota;
@@ -149,6 +150,11 @@ enum Commands {
     Priority {
         #[command(subcommand)]
         command: PriorityCommand,
+    },
+    /// Read or change owner subscription plan prices (`plan_*` methods).
+    Plan {
+        #[command(subcommand)]
+        command: PlanCommand,
     },
     /// Launcher step, as the service user: take the account's pending redemption.
     RedeemClaim {
@@ -293,6 +299,66 @@ enum PriorityCommand {
         server_uid: Option<u32>,
         #[arg(long)]
         provider: String,
+        #[arg(long)]
+        expected_revision: Option<u64>,
+        #[arg(long)]
+        request_id: Option<String>,
+    },
+    /// Print one audit page, newest first.
+    Audit {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        server_uid: Option<u32>,
+        /// Page size, 1–200 (default 50).
+        #[arg(long)]
+        limit: Option<u32>,
+        /// Return entries older than this audit id (`next_before` of the previous page).
+        #[arg(long)]
+        before: Option<i64>,
+    },
+}
+
+/// Owner plan price subcommands; writes need a UID in `[priority] writer_uids`.
+#[derive(Subcommand)]
+enum PlanCommand {
+    /// Print the plan revision, configured accounts with their plans and every stored plan.
+    List {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        server_uid: Option<u32>,
+    },
+    /// Set an account's subscription price in US dollars (at most two decimals).
+    Set {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        server_uid: Option<u32>,
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        price_usd: f64,
+        /// Billing period of the price; only `month` exists.
+        #[arg(long, default_value = "month")]
+        period: String,
+        #[arg(long)]
+        note: Option<String>,
+        /// Compare-and-set revision; the current one is read first when omitted.
+        #[arg(long)]
+        expected_revision: Option<u64>,
+        /// Version-4 UUID identifying this change; generated when omitted.
+        #[arg(long)]
+        request_id: Option<String>,
+    },
+    /// Remove an account's plan price.
+    Clear {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        server_uid: Option<u32>,
+        #[arg(long)]
+        account: String,
         #[arg(long)]
         expected_revision: Option<u64>,
         #[arg(long)]
@@ -1067,6 +1133,122 @@ async fn priority_client(command: PriorityCommand) -> ExitCode {
     }
 }
 
+/// Runs one plan subcommand; same exit statuses as the priority subcommands.
+async fn plan_client(command: PlanCommand) -> ExitCode {
+    let (socket, server_uid) = match &command {
+        PlanCommand::List { socket, server_uid }
+        | PlanCommand::Set {
+            socket, server_uid, ..
+        }
+        | PlanCommand::Clear {
+            socket, server_uid, ..
+        }
+        | PlanCommand::Audit {
+            socket, server_uid, ..
+        } => (socket.clone(), *server_uid),
+    };
+    let path = match socket_path(socket) {
+        Ok(path) => path,
+        Err(code) => {
+            eprintln!("quota plan: {code}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let uid = server_uid.unwrap_or_else(ipc::owner_uid);
+    let request = |method: &str| ipc::Request {
+        version: 1,
+        method: method.into(),
+        ..Default::default()
+    };
+    let current_revision = || async {
+        redeem_call(&path, uid, request("plan_list"))
+            .await
+            .and_then(|value| {
+                value["plan_revision"]
+                    .as_u64()
+                    .ok_or_else(|| "invalid_response".to_owned())
+            })
+    };
+    let write = match command {
+        PlanCommand::List { .. } => Err(request("plan_list")),
+        PlanCommand::Audit { limit, before, .. } => Err(ipc::Request {
+            limit,
+            before,
+            ..request("plan_audit")
+        }),
+        PlanCommand::Set {
+            account,
+            price_usd,
+            period,
+            note,
+            expected_revision,
+            request_id,
+            ..
+        } => Ok((
+            ipc::Request {
+                account: Some(account),
+                price_usd: Some(price_usd),
+                period: Some(period),
+                note,
+                ..request("plan_set")
+            },
+            expected_revision,
+            request_id,
+        )),
+        PlanCommand::Clear {
+            account,
+            expected_revision,
+            request_id,
+            ..
+        } => Ok((
+            ipc::Request {
+                account: Some(account),
+                ..request("plan_clear")
+            },
+            expected_revision,
+            request_id,
+        )),
+    };
+    let result = match write {
+        Err(read) => redeem_call(&path, uid, read).await,
+        Ok((mut change, expected, request_id)) => {
+            let prepared = async {
+                let expected = match expected {
+                    Some(revision) => revision,
+                    None => current_revision().await?,
+                };
+                let id = request_id.map_or_else(redeem::new_request_id, Ok)?;
+                Ok::<_, String>((expected, id))
+            };
+            match prepared.await {
+                Err(code) => Err(code),
+                Ok((expected, id)) => {
+                    change.expected_revision = Some(expected);
+                    change.request_id = Some(id.clone());
+                    match redeem_call(&path, uid, change.clone()).await {
+                        Err(code) if code == "outcome_unknown" => {
+                            redeem_call(&path, uid, change).await
+                        }
+                        other => other,
+                    }
+                    .map_err(|code| format!("{code} (request_id {id})"))
+                }
+            }
+        }
+    };
+    match result {
+        Ok(value) => {
+            let conflict = value["status"] == "conflict";
+            let printed = print_json(&value);
+            if conflict { ExitCode::from(2) } else { printed }
+        }
+        Err(code) => {
+            eprintln!("quota plan: {code}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// Writes one compact nonsecret launcher message to stdout.
 fn print_line(value: &serde_json::Value) -> ExitCode {
     use std::io::Write;
@@ -1373,6 +1555,7 @@ async fn main() -> ExitCode {
             wait,
         } => redeem_client(socket, server_uid, account, credit, request_id, wait).await,
         Commands::Priority { command } => priority_client(command).await,
+        Commands::Plan { command } => plan_client(command).await,
         Commands::RedeemClaim { socket, account } => redeem_claim(socket, account).await,
         Commands::RedeemExecute {
             home,
