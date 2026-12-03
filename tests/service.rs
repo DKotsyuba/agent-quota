@@ -827,3 +827,161 @@ async fn hook_context_reinjects_only_for_changed_session_context() {
         .unwrap()
         .unwrap();
 }
+
+/// Runs the real `priority` CLI against the test service and returns its exit code and JSON.
+async fn priority_cli(socket: &Path, args: &[&str]) -> (i32, Value, String) {
+    let output = Command::new(binary())
+        .arg("priority")
+        .arg(args[0])
+        .arg("--socket")
+        .arg(socket)
+        .args(&args[1..])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    let value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+    (
+        output.status.code().unwrap(),
+        value,
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// Owner priority over the socket and CLI: an exclusion blocks the provider in the
+/// pace order at once, a stale revision conflicts, and every change is audited.
+#[tokio::test]
+async fn priority_cli_excludes_conflicts_and_audits() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let home = root.path().join("home");
+    let config = root.path().join("config.toml");
+    let socket = root.path().join("quota.sock");
+    // SAFETY: geteuid has no pointer arguments or preconditions.
+    let uid = unsafe { libc::geteuid() };
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+interval_seconds = 60
+[[sources]]
+account = "fixture"
+provider = "codex"
+auth_family = "openai"
+credential = "file:/synthetic/must-not-be-read"
+limits_source = "none"
+models = [{{ id = "model-a" }}]
+[sources.harness]
+id = "codex"
+binary = "/bin/true"
+[priority]
+writer_uids = [{uid}]
+"#
+        ),
+    )
+    .unwrap();
+    let mut child = start(&home, &config, &socket);
+    wait_for(&socket, "status", |value| {
+        value["result"]["status"] == "running"
+    })
+    .await;
+
+    let (code, list, _) = priority_cli(&socket, &["list"]).await;
+    assert_eq!(code, 0);
+    assert_eq!(list["priority_revision"], 0);
+    assert_eq!(list["can_write"], true);
+    assert_eq!(
+        list["providers"],
+        json!([{"provider":"codex","until_reset_at":null}])
+    );
+    // No fresh reset: `until_reset` cannot be captured.
+    let (code, _, stderr) = priority_cli(
+        &socket,
+        &[
+            "set",
+            "--provider",
+            "codex",
+            "--excluded",
+            "--expiry",
+            "until_reset",
+        ],
+    )
+    .await;
+    assert_eq!(code, 1);
+    assert!(stderr.contains("reset_unavailable"), "{stderr}");
+    let (code, set, _) = priority_cli(
+        &socket,
+        &[
+            "set",
+            "--provider",
+            "codex",
+            "--excluded",
+            "--expiry",
+            "forever",
+            "--reason",
+            "не использовать",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "{set}");
+    assert_eq!(set["status"], "applied");
+    assert_eq!(set["priority_revision"], 1);
+    assert_eq!(set["rule"]["reason"], "не использовать");
+    let capacity = request(&socket, "pace_capacity").await;
+    let capacity = &capacity["result"];
+    assert_eq!(capacity["priority_revision"], 1);
+    assert_eq!(capacity["providers"][0]["eligibility"], "blocked");
+    assert_eq!(
+        capacity["providers"][0]["models"][0]["reason_code"],
+        "owner_excluded"
+    );
+
+    let (code, conflict, _) = priority_cli(
+        &socket,
+        &[
+            "set",
+            "--provider",
+            "codex",
+            "--multiplier",
+            "2",
+            "--expiry",
+            "day",
+            "--expected-revision",
+            "0",
+        ],
+    )
+    .await;
+    assert_eq!(code, 2);
+    assert_eq!(conflict["status"], "conflict");
+    assert_eq!(conflict["priority_revision"], 1);
+    let (code, _, stderr) = priority_cli(
+        &socket,
+        &[
+            "set",
+            "--provider",
+            "glm",
+            "--multiplier",
+            "2",
+            "--expiry",
+            "day",
+        ],
+    )
+    .await;
+    assert_eq!(code, 1);
+    assert!(stderr.contains("unknown_provider"), "{stderr}");
+    let (code, cleared, _) = priority_cli(&socket, &["clear", "--provider", "codex"]).await;
+    assert_eq!(code, 0);
+    assert_eq!(cleared["priority_revision"], 2);
+    assert_eq!(cleared["previous"]["excluded"], true);
+
+    let (code, audit, _) = priority_cli(&socket, &["audit", "--limit", "1"]).await;
+    assert_eq!(code, 0);
+    assert_eq!(audit["entries"][0]["action"], "clear");
+    assert_eq!(audit["entries"][0]["actor_uid"], uid);
+    let before = audit["next_before"].as_i64().unwrap().to_string();
+    let (_, older, _) = priority_cli(&socket, &["audit", "--before", &before]).await;
+    assert_eq!(older["entries"][0]["action"], "set");
+    assert_eq!(older["entries"][0]["new"]["excluded"], true);
+    assert_eq!(older["next_before"], Value::Null);
+    stop(&mut child).await;
+}

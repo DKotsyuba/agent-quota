@@ -76,6 +76,10 @@ timeout_seconds = 30
 # priority_multiplier = 1.0
 # ordered_accounts = false
 
+# Optional owner priority writers (default none: priority_set/clear are refused):
+# [priority]
+# writer_uids = [1000]
+
 # For an unobserved account, use limits_source = "none" and omit the collector.
 # For a separate credential-owning UID, use execution = "external" and the
 # probe/ingest procedure in docs/api.md; no credential is read by the service.

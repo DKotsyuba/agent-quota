@@ -92,8 +92,9 @@ context. On each prompt the hook reads the service within 750 ms, once, or
 twice for an older service that needs the legacy read. It
 emits on a session's first prompt or a change in provider or model order, pace
 state, reason, eligibility, owner reserve status, binding window, window reset,
-10-point remaining quota bucket or priority revision. Score drift alone does not
-re-emit. An
+10-point remaining quota bucket, priority revision or owner rule expiry. Score
+drift alone does not re-emit. An active [owner priority](docs/api.md#owner-priority)
+rule shows as `×2 owner` after the score or `excluded by owner`. An
 unreachable service yields one `Quota unavailable since HH:MMZ` context line
 for a tracked session that received quota context, followed by silence until
 recovery. The first successful block after recovery is delivered even if quota

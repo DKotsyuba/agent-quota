@@ -63,8 +63,8 @@ source; one without a collector uses `limits_source = "none"` and stays
 `unknown`. Changing a weight changes the configuration revision, so coverage is
 `partial` until the next completed collection round under that revision. The
 weights affect only the legacy capacity order; collection, `get_quota` and the
-[pace reads](api.md#pace-reads) are unchanged. The pace order is quota-only and
-uses an effective multiplier of 1 until owner priority controls exist.
+[pace reads](api.md#pace-reads) are unchanged. The pace order is quota-only;
+only runtime [owner priority](#owner-priority) rules change its multipliers.
 
 Both credit settings accept numbers from `0.0` to `2.0`. The reset floor is
 applied before the historical reset multiplier `1 + n/(n + 1)`; a zero floor
@@ -77,6 +77,26 @@ Pace thresholds, the 10% Claude weekly owner reserve and the score formulas are
 fixed by pace policy version 1 and have no configuration keys. A source is a
 Claude subscription for the reserve when its harness is `claude-code` or its
 `auth_family` is `anthropic`; all bindings of that account share the reserve.
+
+## Owner priority
+
+Runtime provider rules (a factor in 0.5–3.0 or "do not use") are stored in the
+service database and changed with the [priority methods](api.md#owner-priority)
+or `agent-quota priority`. The configuration names only who may change them:
+
+```toml
+[priority]
+writer_uids = [1000]   # peer UIDs allowed to call priority_set / priority_clear
+```
+
+Absent or empty `writer_uids` (the default) refuses every write with
+`priority_writes_disabled`. Reads (`priority_list`, `priority_audit`) stay open
+to every connected peer. The service UID is not implied: list it to write from
+the service account. A listed UID must also be able to connect at all, as the
+service UID or through `serve --allow-uid` with the prepared shared socket
+directory. At most 64 entries are accepted. The list is re-read on each write,
+so a configuration change takes effect without a restart. Like any edit, it
+changes the configuration revision.
 
 ## Reset-credit redemption
 

@@ -12,7 +12,9 @@ use crate::quota::{
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
+mod priority;
 mod redeem;
+pub use priority::PriorityError;
 #[cfg(test)]
 pub use redeem::CLAIM_TTL_SECONDS as REDEEM_CLAIM_TTL_SECONDS;
 pub use redeem::{RedeemClaim, RedeemError};
@@ -326,6 +328,7 @@ impl QuotaStore {
              state TEXT NOT NULL, PRIMARY KEY(account_id,quota_key,source,window_id));",
         )?;
         Self::redeem_schema(&tx)?;
+        Self::priority_schema(&tx)?;
         tx.commit()?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         Ok(Self { conn })

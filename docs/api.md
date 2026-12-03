@@ -3,7 +3,8 @@
 The resident service exposes protocol version 1 as one newline-delimited JSON
 request and response per Unix socket connection. Reads use persisted observations;
 they do not run collectors or start model turns. The only client-initiated
-change is the separately authorized [reset-credit redemption](#reset-credit-redemption). The service and client authenticate
+changes are the separately authorized [reset-credit redemption](#reset-credit-redemption)
+and [owner priority](#owner-priority) writes. The service and client authenticate
 the local peer by UID. The default socket is owner-only; a separate explicitly
 allowlisted client UID requires an operator-prepared setgid socket directory.
 Clients must configure the expected service UID when it differs from their own.
@@ -325,11 +326,15 @@ when the cap reduces the balance, otherwise null. `headroom_pp` and
 `eligibility` is `eligible` (scored), `unverified` (unknown pace, a fallback only
 where all owner policy is verified) or `blocked`. `effective_score` is
 `base_score * effective_multiplier`, rounded to three decimals, for eligible
-bindings only. Before owner priority controls, `effective_multiplier` is 1,
-`priority_revision` is 0 and `priority_expires_at` is null: source and provider
-`priority_multiplier` weights and reset or paid credits apply only to the legacy
-reads. `reevaluate_at` is the earliest window `state_until`, capped at 300
-seconds after `evaluated_at` because scores drift with time.
+bindings only. `effective_multiplier` is the factor of an active
+[owner priority](#owner-priority) rule for the binding's provider, otherwise 1;
+an active exclusion makes the binding `blocked` with `owner_excluded` and a null
+effective score. `priority_expires_at` is that rule's expiry (null without a rule
+or for `forever`) and `priority_revision` the revision of the rules read (0 before
+the first change). Source and provider `priority_multiplier` weights and reset
+or paid credits apply only to the legacy reads. `reevaluate_at` is the earliest
+window `state_until` or active rule expiry, capped at 300 seconds after
+`evaluated_at` because scores drift with time.
 
 ### Results
 
@@ -378,6 +383,171 @@ collection coverage is not `complete` or any ranked binding is unknown. Like
 the other reads, the result is an estimate at `evaluated_at`, not a reservation:
 recheck before each new launch, because one launch can consume more than the
 headroom and concurrent starts can see the same observation.
+
+## Owner priority
+
+Four methods within protocol version 1 let the owner raise, lower or exclude a
+provider in the [pace order](#pace-reads). A service older than these methods
+answers `unsupported_method`. They use the read transport: one request per
+connection, the 64 KiB request cap and the five-second deadline. A rule targets
+one configured provider alias (all its accounts and models): either a factor in
+0.5–3.0 or an exclusion ("do not use"). The legacy `capacity` order and its
+configured `priority_multiplier` weights are unaffected.
+
+```json
+{"version":1,"method":"priority_list"}
+{"version":1,"method":"priority_audit","limit":50,"before":120}
+{"version":1,"method":"priority_set","provider":"glm","multiplier":2.0,"expiry":"until_reset","reason":"burn before reset","expected_revision":3,"request_id":"0b6f1f0e-8d0a-4c55-9d0e-2f3b6a7c8d9e"}
+{"version":1,"method":"priority_set","provider":"claude","excluded":true,"expiry":"day","expected_revision":4,"request_id":"5d0c8a7e-1f2b-4c3d-8e4f-5a6b7c8d9e0f"}
+{"version":1,"method":"priority_clear","provider":"glm","expected_revision":5,"request_id":"9a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d"}
+```
+
+`op` is accepted in place of `method`; no other field may be present. Fields:
+
+| Field | Methods | Meaning |
+|---|---|---|
+| `provider` | set, clear | Configured provider alias. |
+| `multiplier` | set | Finite factor 0.5–3.0. Exactly one of `multiplier` and `excluded: true`; `excluded: false` may accompany a factor. |
+| `excluded` | set | `true` for "do not use". It overrides any factor. |
+| `expiry` | set | `until_reset`, `day` or `forever`. |
+| `reason` | set | Optional note, trimmed, at most 256 UTF-8 bytes, no control characters. Blank means none. |
+| `expected_revision` | set, clear | Required compare-and-set `priority_revision`. |
+| `request_id` | set, clear | Client-chosen canonical lowercase version-4 UUID. |
+| `limit` | audit | Page size 1–200, default 50. |
+| `before` | audit | Return entries with `id` below this cursor; omit for the newest page. |
+
+**Expiry.** The service stores the concrete end time when it commits a set:
+`day` is 24 h after commit. `forever` has a null `expires_at` and lasts until
+replaced or cleared. `until_reset` captures the reset of the provider's binding
+window. It uses the first model, in the provider's pace order without owner
+rules, with fresh pace evidence and a future binding-window reset. That is the
+`until_reset_at` reported by `priority_list`. Without one the set fails with
+`reset_unavailable`; use `day` or `forever`. A rule stops applying when
+`evaluated_at >= expires_at`, also after a restart. No background job deletes
+it: `priority_list` reports it as `expired` until it is replaced or cleared.
+
+**Rule object** (in list, write results and audit):
+
+```json
+{"provider":"glm","multiplier":2.0,"excluded":false,"expiry":"until_reset",
+ "expires_at":1796572800.0,"reason":"burn before reset","set_at":1796212800.0,
+ "set_by_uid":1000,"revision":4}
+```
+
+`multiplier` is null for an exclusion. `set_at` is the server commit time, and
+`set_by_uid` the authenticated peer UID. `revision` is the priority revision
+the rule created. Times are Unix seconds.
+
+**`priority_list`** is open to every connected reader:
+
+```json
+{"version":1,"result":{"priority_revision":4,"evaluated_at":1796212900.0,
+ "writes_enabled":true,"can_write":false,
+ "providers":[{"provider":"claude","until_reset_at":1796245200.0},
+              {"provider":"glm","until_reset_at":null}],
+ "rules":[{"provider":"glm","multiplier":2.0,"excluded":false,"expiry":"until_reset",
+   "expires_at":1796572800.0,"reason":"burn before reset","set_at":1796212800.0,
+   "set_by_uid":1000,"revision":4,"status":"active"}]}}
+```
+
+`providers` lists configured providers in declaration order. `rules` lists
+every stored rule by provider with `status` `active` or `expired`, including a
+rule for a provider that was later removed from the configuration.
+`writes_enabled` means the configuration names at least one writer. `can_write`
+means the calling peer is one of them.
+
+**`priority_set` / `priority_clear`** are restricted to UIDs in
+[`[priority] writer_uids`](configuration.md#owner-priority). Each successful
+write increments `priority_revision` by one. It also replaces or removes the
+provider's rule and appends one audit entry in the same SQLite transaction. A
+clear of a provider without a rule is also a recorded change. An applied write
+returns:
+
+```json
+{"version":1,"result":{"status":"applied","request_id":"0b6f1f0e-8d0a-4c55-9d0e-2f3b6a7c8d9e",
+ "provider":"glm","priority_revision":4,"audit_id":17,"previous":null,
+ "rule":{"provider":"glm","multiplier":2.0,"excluded":false,"expiry":"until_reset",
+   "expires_at":1796572800.0,"reason":"burn before reset","set_at":1796212800.0,
+   "set_by_uid":1000,"revision":4},"replayed":false}}
+```
+
+`rule` is null after a clear, and `previous` is the replaced or removed rule or
+null. A stale `expected_revision` is not an error and stores nothing:
+
+```json
+{"version":1,"result":{"status":"conflict","request_id":"...","provider":"glm",
+ "expected_revision":3,"priority_revision":5,"rule":{"...":"current rule or null"},"replayed":false}}
+```
+
+Re-read `priority_list` and retry with the current revision. A conflict does
+not bind the `request_id`, so the retry may reuse it.
+
+Idempotency applies to applied writes. Repeating the same `request_id` from the
+same peer UID with the same payload returns the stored original result with
+`"replayed":true`, even when its `expected_revision` is now stale. The payload is
+`provider`, set fields and `expected_revision`. Nothing changes. The same
+`request_id` with another payload or UID returns `request_conflict`. A
+client whose reply was lost gets `outcome_unknown`. It must resend the same
+request, never a new `request_id` for the same intent. The CLI does this once
+automatically.
+
+**`priority_audit`** is open to every connected reader and returns entries
+newest first:
+
+```json
+{"version":1,"result":{"priority_revision":5,"evaluated_at":1796213000.0,
+ "entries":[{"id":18,"revision":5,"at":1796212950.0,"actor_uid":1000,
+   "request_id":"9a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d","action":"clear","provider":"glm",
+   "old":{"provider":"glm","multiplier":2.0,"...":"rule object"},"new":null,"expired":false}],
+ "next_before":18}}
+```
+
+`action` is `set` or `clear`. `old` and `new` are rule objects or null. `at` is
+the server commit time and `actor_uid` the authenticated peer UID. `expired`
+is true when `new` has expired at `evaluated_at`. `next_before` is the
+cursor of the next older page, or null on the last page. Entries are never
+changed or deleted.
+
+**Errors** (`{"version":1,"error":"code"}`):
+
+- `priority_writes_disabled`: the configuration names no writer. This is the default.
+- `unauthorized`: the peer UID is not in `writer_uids`.
+- `invalid_request`: missing, extra or malformed fields; a factor out of
+  range; both or neither of `multiplier` and `excluded: true`; an unknown
+  `expiry`; an over-long reason; a `request_id` that is not a canonical v4 UUID;
+  or an audit `limit` outside 1–200.
+- `unknown_provider`: set for an unconfigured provider, or clear for a
+  provider that is neither configured nor has a stored rule.
+- `reset_unavailable`: `until_reset` without a fresh future reset.
+- `request_conflict`: the `request_id` was applied with another payload or UID.
+- `storage_error`: nothing was committed. `outcome_unknown` (client only):
+  the reply was lost after sending a write.
+
+**Effect.** Every pace read evaluates the stored rules at its own
+`evaluated_at` under the same store lock as the quota rows. A committed write
+therefore changes the next `pace_capacity` and `pace_snapshot`, the
+`UserPromptSubmit` hook and Agent Run's guide without waiting for a collection
+or for a restart. The hook digest includes `priority_revision` and each model's
+`priority_expires_at`, so a change or an expiry re-emits the block. The hook
+shows a factor as `1.967 ×3 owner` after the effective score and an exclusion
+as `excluded by owner` in place of the score. Pace schema 1 and policy 1 are
+unchanged; the fields were already part of version 1.
+
+The priority methods are not exposed as MCP tools. The CLI prints results as JSON:
+
+```bash
+agent-quota priority list  --socket /absolute/quota.sock --server-uid 990
+agent-quota priority set   --socket ... --server-uid 990 --provider glm --multiplier 2 \
+  --expiry until_reset [--reason TEXT] [--expected-revision N] [--request-id UUID]
+agent-quota priority set   --socket ... --provider claude --excluded --expiry day
+agent-quota priority clear --socket ... --provider glm [--expected-revision N]
+agent-quota priority audit --socket ... [--limit 50] [--before ID]
+```
+
+Without `--expected-revision` the CLI reads the current revision first, so a
+concurrent change between the two reads still conflicts. It exits 0 for a read
+or an applied write, 2 for a conflict and 1 for an error. On error it prints the
+`request_id` to stderr.
 
 ## Reset-credit redemption
 
