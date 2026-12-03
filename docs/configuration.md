@@ -137,11 +137,16 @@ or `agent-quota priority`. The configuration names only who may change them:
 
 ```toml
 [priority]
-writer_uids = [1000]   # peer UIDs allowed to call priority_set / priority_clear
+writer_uids = [1000]   # peer UIDs allowed to change owner settings
 ```
 
-Absent or empty `writer_uids` (the default) refuses every write with
-`priority_writes_disabled`. Reads (`priority_list`, `priority_audit`) stay open
+`writer_uids` governs all owner settings: the priority writes
+(`priority_set`, `priority_clear`) and the [plan price](api.md#plan-prices)
+writes (`plan_set`, `plan_clear`). There is no second list.
+
+Absent or empty `writer_uids` (the default) refuses every write of either
+kind with `priority_writes_disabled`. Reads (`priority_list`, `priority_audit`,
+`plan_list`, `plan_audit`) stay open
 to every connected peer. The service UID is not implied: list it to write from
 the service account. A listed UID must also be able to connect at all, as the
 service UID or through `serve --allow-uid` with the prepared shared socket

@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.5.0
+
+### Added
+
+- Owner subscription plan prices per account: protocol-v1 methods `plan_list`,
+  `plan_set`, `plan_clear` and paginated `plan_audit`, plus
+  `agent-quota plan list|set|clear|audit`. A plan is a price in US dollars
+  (above 0, at most 10 000, two decimals), a `period` (only `month` exists; the
+  field allows a later `year`) and an optional note. It is informational: the
+  account's `plan` (`price_usd`, `period`, `set_at`, `revision`) is added to
+  `snapshot` and `pace_snapshot`, observe-only accounts included, and to
+  nothing an agent reads (`capacity`, `pace_capacity`, the hook). Writers are the
+  same `[priority] writer_uids` list, which now governs all owner settings.
+  Writes use compare-and-set on `plan_revision`, an idempotent `request_id` and
+  an append-only audit, like priority. An unconfigured account answers
+  `unknown_account`. Pace schema 1 and policy 1 are unchanged.
+
 ## 0.4.9
 
 ### Added

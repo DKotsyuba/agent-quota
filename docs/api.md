@@ -3,8 +3,8 @@
 The resident service exposes protocol version 1 as one newline-delimited JSON
 request and response per Unix socket connection. Reads use persisted observations;
 they do not run collectors or start model turns. The only client-initiated
-changes are the separately authorized [reset-credit redemption](#reset-credit-redemption)
-and [owner priority](#owner-priority) writes. The service and client authenticate
+changes are the separately authorized [reset-credit redemption](#reset-credit-redemption),
+[owner priority](#owner-priority) writes and [plan price](#plan-prices) writes. The service and client authenticate
 the local peer by UID. The default socket is owner-only; a separate explicitly
 allowlisted client UID requires an operator-prepared setgid socket directory.
 Clients must configure the expected service UID when it differs from their own.
@@ -605,6 +605,138 @@ Without `--expected-revision` the CLI reads the current revision first, so a
 concurrent change between the two reads still conflicts. It exits 0 for a read
 or an applied write, 2 for a conflict and 1 for an error. On error it prints the
 `request_id` to stderr.
+
+## Plan prices
+
+Four methods within protocol version 1 let the owner store the subscription
+plan price of an account, so a dashboard can show task cost in subscription
+terms (task quota % × plan price). A service older than these methods answers
+`unsupported_method`. They follow the owner priority pattern: the read
+transport, compare-and-set, an idempotent `request_id` and an append-only
+audit. A plan is informational only: no ranking reads it.
+
+```json
+{"version":1,"method":"plan_list"}
+{"version":1,"method":"plan_audit","limit":50,"before":12}
+{"version":1,"method":"plan_set","account":"claude-acct","price_usd":200.0,"period":"month","note":"Max","expected_revision":3,"request_id":"0b6f1f0e-8d0a-4c55-9d0e-2f3b6a7c8d9e"}
+{"version":1,"method":"plan_clear","account":"claude-acct","expected_revision":4,"request_id":"5d0c8a7e-1f2b-4c3d-8e4f-5a6b7c8d9e0f"}
+```
+
+`op` is accepted in place of `method`; no other field may be present. Fields:
+
+| Field | Methods | Meaning |
+|---|---|---|
+| `account` | set, clear | Configured account name, observe-only sources included. |
+| `price_usd` | set | Required finite price in US dollars: above 0, at most 10 000, with at most two decimals. |
+| `period` | set | Required billing period. Only `month` exists; the field allows a later `year`. |
+| `note` | set | Optional note, trimmed, at most 256 UTF-8 bytes, no control characters. Blank means none. |
+| `expected_revision` | set, clear | Required compare-and-set `plan_revision`. |
+| `request_id` | set, clear | Client-chosen canonical lowercase version-4 UUID. |
+| `limit` | audit | Page size 1–200, default 50. |
+| `before` | audit | Return entries with `id` below this cursor; omit for the newest page. |
+
+**Plan object** (in list, write results and audit):
+
+```json
+{"account":"claude-acct","price_usd":200.0,"period":"month","note":"Max",
+ "set_at":1796212800.0,"set_by_uid":1000,"revision":4}
+```
+
+`set_at` is the server commit time and `set_by_uid` the authenticated peer UID.
+`revision` is the plan revision the plan created. Times are Unix seconds.
+
+**`plan_list`** is open to every connected reader:
+
+```json
+{"version":1,"result":{"plan_revision":4,"writes_enabled":true,"can_write":false,
+ "accounts":[{"account":"claude-acct","plan":{"account":"claude-acct","price_usd":200.0,
+   "period":"month","note":"Max","set_at":1796212800.0,"set_by_uid":1000,"revision":4}},
+  {"account":"glm-acct","plan":null}],
+ "plans":[{"account":"claude-acct","...":"plan object"}]}}
+```
+
+`accounts` lists configured accounts in declaration order, each with its plan
+or null. `plans` lists every stored plan by account, including one of an
+account removed from the configuration.
+
+**`plan_set` / `plan_clear`** are restricted to the same UIDs as the priority
+writes, [`[priority] writer_uids`](configuration.md#owner-priority); there is
+no second list. Each successful write increments `plan_revision`, replaces or
+removes the account's plan and appends one audit entry in the same SQLite
+transaction. A clear of an account without a plan is also a recorded change.
+An applied write returns:
+
+```json
+{"version":1,"result":{"status":"applied","request_id":"5d0c8a7e-1f2b-4c3d-8e4f-5a6b7c8d9e0f",
+ "account":"claude-acct","plan_revision":4,"audit_id":17,
+ "previous":{"account":"claude-acct","price_usd":180.0,"...":"plan object"},
+ "plan":null,"replayed":false}}
+```
+
+`plan` is null after a clear, and `previous` is the replaced or removed plan or
+null. A stale `expected_revision` is not an error and stores nothing:
+
+```json
+{"version":1,"result":{"status":"conflict","request_id":"...","account":"claude-acct",
+ "expected_revision":3,"plan_revision":5,"plan":{"...":"current plan or null"},"replayed":false}}
+```
+
+Re-read `plan_list` and retry with the current revision. A conflict does not
+bind the `request_id`. Replay follows [owner priority](#owner-priority): the
+same `request_id`, peer UID and payload (`account`, set fields,
+`expected_revision`) returns the stored result with `"replayed":true`; another
+payload or UID returns `request_conflict`.
+
+**`plan_audit`** is open to every connected reader and returns entries newest
+first:
+
+```json
+{"version":1,"result":{"plan_revision":4,"evaluated_at":1796213000.0,
+ "entries":[{"id":17,"revision":4,"at":1796212950.0,"actor_uid":1000,
+   "request_id":"5d0c8a7e-1f2b-4c3d-8e4f-5a6b7c8d9e0f","action":"clear",
+   "account":"claude-acct","old":{"account":"claude-acct","...":"plan object"},
+   "new":null}],
+ "next_before":17}}
+```
+
+`action` is `set` or `clear`. `old` and `new` are plan objects or null.
+`next_before` is the cursor of the next older page, or null on the last page.
+Entries are never changed or deleted.
+
+**Errors** (`{"version":1,"error":"code"}`):
+
+- `priority_writes_disabled`: the configuration names no writer. This is the default.
+- `unauthorized`: the peer UID is not in `writer_uids`.
+- `invalid_request`: missing, extra or malformed fields; a price out of range
+  or with more than two decimals; an unknown `period`; an over-long note; a
+  `request_id` that is not a canonical v4 UUID; or an audit `limit` outside
+  1–200.
+- `unknown_account`: set or clear for an account that is not configured.
+- `request_conflict`: the `request_id` was applied with another payload or UID.
+- `storage_error`: nothing was committed. `outcome_unknown` (client only):
+  the reply was lost after sending a write.
+
+**Exposure.** Every account of `snapshot` and `pace_snapshot` carries its plan
+as `plan`, observe-only accounts included:
+
+```json
+"plan":{"price_usd":200.0,"period":"month","set_at":1796212800.0,"revision":4}
+```
+
+Read `plan` as null when it is absent (no plan is set). `capacity`,
+`pace_capacity` and the hook never carry it. Pace schema 1 and policy 1 are
+unchanged.
+
+The plan methods are not exposed as MCP tools. The CLI prints results as JSON
+with the same exit statuses as `agent-quota priority`:
+
+```bash
+agent-quota plan list  --socket /absolute/quota.sock --server-uid 990
+agent-quota plan set   --socket ... --server-uid 990 --account claude-acct --price-usd 200 \
+  [--period month] [--note TEXT] [--expected-revision N] [--request-id UUID]
+agent-quota plan clear --socket ... --account claude-acct [--expected-revision N]
+agent-quota plan audit --socket ... [--limit 50] [--before ID]
+```
 
 ## Reset-credit redemption
 

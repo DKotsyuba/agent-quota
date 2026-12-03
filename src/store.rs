@@ -12,6 +12,7 @@ use crate::quota::{
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
+mod plan;
 mod priority;
 mod redeem;
 pub use priority::PriorityError;
@@ -329,6 +330,7 @@ impl QuotaStore {
         )?;
         Self::redeem_schema(&tx)?;
         Self::priority_schema(&tx)?;
+        Self::plan_schema(&tx)?;
         tx.commit()?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         Ok(Self { conn })

@@ -8,7 +8,7 @@ use crate::{
     forecast::{self, Forecast, Key, Sample, WindowExplanation},
     pace,
     pace_view::{self, BindingView, PaceAccountView, PaceWindowView},
-    priority,
+    plan, priority,
     quota::{
         AccountId, CollectorScope, MAX_OUTPUT_MODELS, MAX_OUTPUT_WINDOWS,
         normalize_collector_output,
@@ -766,6 +766,111 @@ impl Engine {
             "priority_revision": revision,
             "evaluated_at": at,
             "entries": entries.iter().map(|entry| entry.listed(at)).collect::<Vec<_>>(),
+            "next_before": next_before,
+        }))
+    }
+
+    /// Lists the plan revision, every configured account with its plan, and every
+    /// stored plan, including one of an account removed from the configuration.
+    pub(crate) fn plan_list(&self, peer: Option<u32>) -> Result<Value, &'static str> {
+        let settings = self.current_settings()?;
+        let (revision, plans) = self
+            .store
+            .lock()
+            .map_err(|_| "internal_error")?
+            .plans()
+            .map_err(priority_error)?;
+        let writers = &settings.config.priority.writer_uids;
+        let mut accounts: Vec<&str> = Vec::new();
+        for source in &settings.config.sources {
+            if !accounts.contains(&source.account.as_str()) {
+                accounts.push(source.account.as_str());
+            }
+        }
+        Ok(json!({
+            "plan_revision": revision,
+            "writes_enabled": !writers.is_empty(),
+            "can_write": peer.is_some_and(|uid| writers.contains(&uid)),
+            "accounts": accounts.iter().map(|account| json!({
+                "account": account,
+                "plan": plans.iter().find(|plan| plan.account == *account),
+            })).collect::<Vec<_>>(),
+            "plans": plans,
+        }))
+    }
+
+    /// Applies one authorized `plan_set` or `plan_clear` under compare-and-set.
+    pub(crate) fn plan_change(
+        &self,
+        change: plan::Change,
+        peer: Option<u32>,
+    ) -> Result<Value, &'static str> {
+        self.plan_change_at(change, peer, now())
+    }
+
+    /// Applies a plan write at one server clock.
+    fn plan_change_at(
+        &self,
+        change: plan::Change,
+        peer: Option<u32>,
+        at: f64,
+    ) -> Result<Value, &'static str> {
+        let settings = self.current_settings()?;
+        let writers = &settings.config.priority.writer_uids;
+        if writers.is_empty() {
+            return Err("priority_writes_disabled");
+        }
+        let actor = peer
+            .filter(|uid| writers.contains(uid))
+            .ok_or("unauthorized")?;
+        let mut store = self.store.lock().map_err(|_| "internal_error")?;
+        if let Some(result) = store.plan_replay(&change, actor).map_err(priority_error)? {
+            return Ok(result);
+        }
+        if !settings
+            .config
+            .sources
+            .iter()
+            .any(|source| source.account.as_str() == change.account)
+        {
+            return Err("unknown_account");
+        }
+        let result = store
+            .plan_write(&change, actor, at)
+            .map_err(priority_error)?;
+        if result["status"] == "applied" && result["replayed"] == false {
+            eprintln!(
+                "quota plan: revision {} account {} {} by uid {actor}",
+                result["plan_revision"],
+                change.account,
+                if change.set.is_some() { "set" } else { "clear" },
+            );
+        }
+        Ok(result)
+    }
+
+    /// Reads one page of the plan audit, newest first.
+    pub(crate) fn plan_audit(
+        &self,
+        limit: Option<u32>,
+        before: Option<i64>,
+    ) -> Result<Value, &'static str> {
+        let limit = limit.map_or(plan::AUDIT_DEFAULT_LIMIT, |limit| limit as usize);
+        if limit == 0 || limit > plan::AUDIT_MAX_LIMIT || before.is_some_and(|id| id < 1) {
+            return Err("invalid_request");
+        }
+        let store = self.store.lock().map_err(|_| "internal_error")?;
+        let (revision, _) = store.plans().map_err(priority_error)?;
+        let mut entries = store
+            .plan_audit(before, limit + 1)
+            .map_err(priority_error)?;
+        let more = entries.len() > limit;
+        entries.truncate(limit);
+        let next_before = more.then(|| entries.last().map(|entry| entry.id)).flatten();
+        Ok(json!({
+            "plan_revision": revision,
+            "evaluated_at": now(),
+            "entries": entries,
             "next_before": next_before,
         }))
     }
@@ -2682,6 +2787,254 @@ instance = "fixture-instance"
         );
     }
 
+    /// Builds a plan write as the IPC layer would.
+    fn plan_write(
+        account: &str,
+        set: Option<(f64, &str, Option<&str>)>,
+        expected: u64,
+        id: &str,
+    ) -> plan::Change {
+        plan_change(&plan_request(account, set, expected, id)).unwrap()
+    }
+
+    /// The `plan_set` or `plan_clear` request behind a plan write.
+    fn plan_request(
+        account: &str,
+        set: Option<(f64, &str, Option<&str>)>,
+        expected: u64,
+        id: &str,
+    ) -> crate::ipc::Request {
+        let mut request = crate::ipc::Request {
+            version: 1,
+            method: if set.is_some() {
+                "plan_set"
+            } else {
+                "plan_clear"
+            }
+            .into(),
+            account: Some(account.into()),
+            expected_revision: Some(expected),
+            request_id: Some(id.into()),
+            ..Default::default()
+        };
+        if let Some((price, period, note)) = set {
+            request.price_usd = Some(price);
+            request.period = Some(period.into());
+            request.note = note.map(str::to_owned);
+        }
+        request
+    }
+
+    /// Plan writes share the priority writers and need a configured account.
+    #[test]
+    fn plan_writes_require_a_listed_writer_and_a_configured_account() {
+        let set = || plan_write("claude-acct", Some((20.0, "month", None)), 0, ID1);
+        let (_root, engine) = priority_engine("");
+        assert_eq!(
+            engine.plan_change_at(set(), Some(OWNER), PACE_NOW),
+            Err("priority_writes_disabled")
+        );
+        let (_root, engine) = priority_engine("[1000]");
+        for peer in [None, Some(OWNER + 1)] {
+            assert_eq!(
+                engine.plan_change_at(set(), peer, PACE_NOW),
+                Err("unauthorized")
+            );
+        }
+        let list = engine.plan_list(Some(OWNER + 1)).unwrap();
+        assert_eq!(list["plan_revision"], 0);
+        assert_eq!(list["writes_enabled"], true);
+        assert_eq!(list["can_write"], false);
+        assert_eq!(list["plans"], json!([]));
+        let accounts = list["accounts"].as_array().unwrap();
+        assert!(accounts.len() >= 2);
+        assert!(accounts.iter().all(|entry| entry["plan"] == Value::Null));
+        assert_eq!(
+            engine.plan_list(Some(OWNER)).unwrap()["can_write"],
+            json!(true)
+        );
+        // Priority writers alone do not make an unconfigured account a plan target.
+        for set in [Some((20.0, "month", None)), None] {
+            assert_eq!(
+                engine.plan_change_at(
+                    plan_write("missing-acct", set, 0, ID1),
+                    Some(OWNER),
+                    PACE_NOW
+                ),
+                Err("unknown_account")
+            );
+        }
+        // A price without two decimals or an unknown period is malformed.
+        for set in [(19.999, "month", None), (20.0, "year", None)] {
+            assert_eq!(
+                plan_change(&plan_request("claude-acct", Some(set), 0, ID1)),
+                Err("invalid_request")
+            );
+        }
+        assert_eq!(list["plan_revision"], 0);
+    }
+
+    /// Compare-and-set, idempotent replay, clear, the paginated audit and the
+    /// exposure on both snapshots.
+    #[test]
+    fn plan_writes_are_compare_and_set_idempotent_audited_and_published() {
+        let (_root, engine) = priority_engine("[1000, 1001]");
+        let set = plan_write("claude-acct", Some((20.0, "month", Some(" Max "))), 0, ID1);
+        let first = engine
+            .plan_change_at(set.clone(), Some(OWNER), PACE_NOW)
+            .unwrap();
+        assert_eq!(first["status"], "applied");
+        assert_eq!(first["audit_id"], 1);
+        assert_eq!(first["previous"], Value::Null);
+        let stored = json!({"account":"claude-acct","price_usd":20.0,"period":"month",
+            "note":"Max","set_at":PACE_NOW,"set_by_uid":OWNER,"revision":1});
+        assert_eq!(first["plan"], stored);
+        let exposed = json!({"price_usd":20.0,"period":"month","set_at":PACE_NOW,"revision":1});
+        let account = |read: &Value, name: &str| {
+            read["accounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|account| account["account"] == name)
+                .cloned()
+                .unwrap_or(Value::Null)
+        };
+        for read in [
+            engine.snapshot_at(&[], None, PACE_NOW).unwrap(),
+            engine.pace_snapshot_at(&[], None, PACE_NOW).unwrap(),
+        ] {
+            assert_eq!(account(&read, "claude-acct")["plan"], exposed);
+            for other in read["accounts"].as_array().unwrap() {
+                if other["account"] != "claude-acct" {
+                    assert!(other.get("plan").is_none());
+                }
+            }
+        }
+        // Agent reads never carry it.
+        for read in [
+            engine.capacity_at(None, PACE_NOW).unwrap(),
+            engine.pace_capacity_at(None, PACE_NOW).unwrap(),
+        ] {
+            assert!(!read.to_string().contains("price_usd"));
+        }
+
+        // A stale revision is refused with the current plan and is not recorded.
+        let stale = engine
+            .plan_change_at(
+                plan_write("claude-acct", Some((30.0, "month", None)), 0, ID2),
+                Some(OWNER),
+                PACE_NOW,
+            )
+            .unwrap();
+        assert_eq!(stale["status"], "conflict");
+        assert_eq!(stale["plan_revision"], 1);
+        assert_eq!(stale["expected_revision"], 0);
+        assert_eq!(stale["plan"], stored);
+        // The same id, actor and payload replays the original result, even when stale.
+        let mut replayed = first.clone();
+        replayed["replayed"] = json!(true);
+        assert_eq!(
+            engine
+                .plan_change_at(set.clone(), Some(OWNER), PACE_NOW + 10.0)
+                .unwrap(),
+            replayed
+        );
+        // Another payload or actor for the id conflicts.
+        assert_eq!(
+            engine.plan_change_at(
+                plan_write("claude-acct", Some((25.0, "month", None)), 0, ID1),
+                Some(OWNER),
+                PACE_NOW
+            ),
+            Err("request_conflict")
+        );
+        assert_eq!(
+            engine.plan_change_at(set, Some(OWNER + 1), PACE_NOW),
+            Err("request_conflict")
+        );
+        let list = engine.plan_list(Some(OWNER)).unwrap();
+        assert_eq!(list["plans"], json!([stored]));
+        assert_eq!(
+            account(&list, "claude-acct"),
+            json!({"account":"claude-acct","plan":stored})
+        );
+
+        let cleared = engine
+            .plan_change_at(
+                plan_write("claude-acct", None, 1, ID2),
+                Some(OWNER + 1),
+                PACE_NOW,
+            )
+            .unwrap();
+        assert_eq!(cleared["status"], "applied");
+        assert_eq!(cleared["plan_revision"], 2);
+        assert_eq!(cleared["plan"], Value::Null);
+        assert_eq!(cleared["previous"], stored);
+        assert!(
+            account(
+                &engine.snapshot_at(&[], None, PACE_NOW).unwrap(),
+                "claude-acct"
+            )
+            .get("plan")
+            .is_none()
+        );
+
+        let page = engine.plan_audit(Some(1), None).unwrap();
+        assert_eq!(page["plan_revision"], 2);
+        let entries = page["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["revision"], 2);
+        assert_eq!(entries[0]["action"], "clear");
+        assert_eq!(entries[0]["account"], "claude-acct");
+        assert_eq!(entries[0]["actor_uid"], OWNER + 1);
+        assert_eq!(entries[0]["old"], stored);
+        assert_eq!(entries[0]["new"], Value::Null);
+        assert_eq!(entries[0]["request_id"], ID2);
+        let before = page["next_before"].as_i64().unwrap();
+        let rest = engine.plan_audit(Some(1), Some(before)).unwrap();
+        let entries = rest["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["action"], "set");
+        assert_eq!(entries[0]["actor_uid"], OWNER);
+        assert_eq!(entries[0]["at"], PACE_NOW);
+        assert_eq!(rest["next_before"], Value::Null);
+        assert_eq!(engine.plan_audit(Some(201), None), Err("invalid_request"));
+        // The priority rules and their revision are untouched.
+        let priority = engine.priority_list_at(Some(OWNER), PACE_NOW).unwrap();
+        assert_eq!(priority["priority_revision"], 0);
+        assert_eq!(priority["rules"], json!([]));
+    }
+
+    /// An observe-only account, listed only to the owner, exposes its plan too.
+    #[test]
+    fn plan_is_published_for_an_observe_only_account() {
+        let (_root, engine) = observe_engine("claude");
+        engine
+            .plan_change_at(
+                plan_write("claude-owner-acct", Some((200.0, "month", None)), 0, ID1),
+                Some(OWNER),
+                PACE_NOW,
+            )
+            .unwrap();
+        let exposed = json!({"price_usd":200.0,"period":"month","set_at":PACE_NOW,"revision":1});
+        for read in [
+            engine.snapshot_at(&[], None, PACE_NOW).unwrap(),
+            engine.pace_snapshot_at(&[], None, PACE_NOW).unwrap(),
+        ] {
+            let owner = read["accounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|account| account["account"] == "claude-owner-acct")
+                .unwrap();
+            assert_eq!(owner["plan"], exposed);
+        }
+        assert_eq!(
+            engine.pace_capacity_at(None, PACE_NOW).unwrap()["priority_revision"],
+            0
+        );
+    }
+
     #[test]
     fn snapshot_v2_fixture() {
         let root = tempfile::tempdir().unwrap();
@@ -2850,6 +3203,34 @@ fn priority_change(request: &crate::ipc::Request) -> Result<priority::Change, &'
     })
 }
 
+/// Builds a validated plan write from a `plan_set` or `plan_clear` request.
+fn plan_change(request: &crate::ipc::Request) -> Result<plan::Change, &'static str> {
+    let (Some(account), Some(request_id), Some(expected_revision)) = (
+        request.account.as_deref(),
+        request.request_id.as_deref(),
+        request.expected_revision,
+    ) else {
+        return Err("invalid_request");
+    };
+    if !redeem::valid_request_id(request_id) {
+        return Err("invalid_request");
+    }
+    let set = match request.method.as_str() {
+        "plan_set" => Some(plan::set_plan(
+            request.price_usd.ok_or("invalid_request")?,
+            request.period.as_deref(),
+            request.note.as_deref(),
+        )?),
+        _ => None,
+    };
+    Ok(plan::Change {
+        account: account.to_owned(),
+        set,
+        expected_revision,
+        request_id: request_id.to_owned(),
+    })
+}
+
 /// Maps a priority store refusal to its public protocol code.
 fn priority_error(error: PriorityError) -> &'static str {
     match error {
@@ -2943,6 +3324,10 @@ pub(crate) async fn serve(
                     "priority_audit" => api_engine.priority_audit(request.limit, request.before),
                     "priority_set" | "priority_clear" => priority_change(&request)
                         .and_then(|change| api_engine.priority_change(change, request.peer_uid)),
+                    "plan_list" => api_engine.plan_list(request.peer_uid),
+                    "plan_audit" => api_engine.plan_audit(request.limit, request.before),
+                    "plan_set" | "plan_clear" => plan_change(&request)
+                        .and_then(|change| api_engine.plan_change(change, request.peer_uid)),
                     _ => Err("unsupported_method"),
                 };
                 match result {
@@ -3071,6 +3456,10 @@ struct AccountView {
     /// owner, never offered to agents. Omitted otherwise.
     #[serde(skip_serializing_if = "is_false")]
     observe_only: bool,
+    /// Owner plan price of the account (`price_usd`, `period`, `set_at`,
+    /// `revision`): read as null when omitted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plan: Option<Value>,
     /// Pace windows and binding decisions, published only by the pace reads.
     #[serde(skip)]
     pace: PaceAccountView,
@@ -3382,12 +3771,25 @@ fn state_validity(
 
 /// Builds quota-only forecasts and model states without selecting an account or launching work.
 /// Rows missing either observation bound are not treated as fresh evidence.
+#[cfg(test)]
 fn account_view(
     account: &AccountId,
     history: AccountQuotaHistory,
     config: &QuotaConfig,
     at: f64,
     model_filter: Option<&str>,
+) -> Result<AccountView, &'static str> {
+    account_view_with_plan(account, history, config, at, model_filter, None)
+}
+
+/// Builds an account view that also publishes the owner plan price, if any.
+fn account_view_with_plan(
+    account: &AccountId,
+    history: AccountQuotaHistory,
+    config: &QuotaConfig,
+    at: f64,
+    model_filter: Option<&str>,
+    plan: Option<&plan::Plan>,
 ) -> Result<AccountView, &'static str> {
     let observe_only = config.observe_only(account);
     let mut bindings = BTreeSet::new();
@@ -3690,9 +4092,11 @@ fn account_view(
         advice,
         advice_key,
         observe_only,
+        plan: plan.map(plan::Plan::exposed),
         pace: PaceAccountView {
             account: account.as_str().to_owned(),
             observe_only,
+            plan: plan.map(plan::Plan::exposed),
             windows: pace_windows,
             bindings: pace_bindings,
         },
@@ -3870,6 +4274,7 @@ impl Engine {
             .collect();
         let store = self.store.lock().map_err(|_| "internal_error")?;
         let (priority_revision, rules) = store.priority_rules().map_err(|_| "storage_error")?;
+        let (_, plans) = store.plans().map_err(|_| "storage_error")?;
         let mut views = Vec::with_capacity(requested.len());
         let mut revision = None;
         let mut model_count = 0usize;
@@ -3884,7 +4289,14 @@ impl Engine {
                 return Err("internal_error");
             }
             revision = Some(history.revision);
-            let view = account_view(account, history, &settings.config, at, model_filter)?;
+            let view = account_view_with_plan(
+                account,
+                history,
+                &settings.config,
+                at,
+                model_filter,
+                plans.iter().find(|plan| plan.account == account.as_str()),
+            )?;
             model_count = model_count.saturating_add(view.models.len());
             let windows = view.windows.len().saturating_add(view.latches.len());
             window_count = window_count.saturating_add(windows);

@@ -103,6 +103,10 @@ pub(crate) struct PaceAccountView {
     /// True when every source of the account is `observe_only`; omitted otherwise.
     #[serde(skip_serializing_if = "is_false")]
     pub observe_only: bool,
+    /// Owner plan price of the account, read as null when omitted. Informational
+    /// only: no ranking reads it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<Value>,
     pub windows: Vec<PaceWindowView>,
     pub bindings: Vec<BindingView>,
 }
@@ -877,6 +881,7 @@ mod tests {
         PaceAccountView {
             account: id.into(),
             observe_only: false,
+            plan: None,
             windows,
             bindings,
         }

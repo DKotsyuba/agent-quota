@@ -848,6 +848,134 @@ async fn priority_cli(socket: &Path, args: &[&str]) -> (i32, Value, String) {
     )
 }
 
+/// Runs the real `plan` CLI against the test service and returns its exit code and JSON.
+async fn plan_cli(socket: &Path, args: &[&str]) -> (i32, Value, String) {
+    let output = Command::new(binary())
+        .arg("plan")
+        .arg(args[0])
+        .arg("--socket")
+        .arg(socket)
+        .args(&args[1..])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .unwrap();
+    let value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+    (
+        output.status.code().unwrap(),
+        value,
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// Plan prices over the socket and CLI, with the priority writers: a set reaches
+/// both snapshots, a stale revision conflicts, and every change is audited.
+#[tokio::test]
+async fn plan_cli_sets_conflicts_and_audits() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let home = root.path().join("home");
+    let config = root.path().join("config.toml");
+    let socket = root.path().join("quota.sock");
+    // SAFETY: geteuid has no pointer arguments or preconditions.
+    let uid = unsafe { libc::geteuid() };
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+interval_seconds = 60
+[[sources]]
+account = "fixture"
+provider = "codex"
+auth_family = "openai"
+credential = "file:/synthetic/must-not-be-read"
+limits_source = "none"
+models = [{{ id = "model-a" }}]
+[sources.harness]
+id = "codex"
+binary = "/bin/true"
+[priority]
+writer_uids = [{uid}]
+"#
+        ),
+    )
+    .unwrap();
+    let mut child = start(&home, &config, &socket);
+    wait_for(&socket, "status", |value| {
+        value["result"]["status"] == "running"
+    })
+    .await;
+
+    let (code, list, _) = plan_cli(&socket, &["list"]).await;
+    assert_eq!(code, 0);
+    assert_eq!(list["plan_revision"], 0);
+    assert_eq!(list["can_write"], true);
+    assert_eq!(list["accounts"], json!([{"account":"fixture","plan":null}]));
+    let before = request(&socket, "snapshot").await;
+    assert_eq!(before["result"]["accounts"][0].get("plan"), None);
+    let (code, set, _) = plan_cli(
+        &socket,
+        &[
+            "set",
+            "--account",
+            "fixture",
+            "--price-usd",
+            "200",
+            "--note",
+            "Max",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "{set}");
+    assert_eq!(set["status"], "applied");
+    assert_eq!(set["plan_revision"], 1);
+    assert_eq!(set["plan"]["price_usd"], 200.0);
+    assert_eq!(set["plan"]["period"], "month");
+    let plan = json!({"price_usd":200.0,"period":"month","set_at":set["plan"]["set_at"],
+        "revision":1});
+    let snapshot = request(&socket, "snapshot").await;
+    assert_eq!(snapshot["result"]["accounts"][0]["plan"], plan);
+    let pace = request(&socket, "pace_snapshot").await;
+    assert_eq!(pace["result"]["accounts"][0]["plan"], plan);
+
+    let (code, conflict, _) = plan_cli(
+        &socket,
+        &[
+            "set",
+            "--account",
+            "fixture",
+            "--price-usd",
+            "100",
+            "--expected-revision",
+            "0",
+        ],
+    )
+    .await;
+    assert_eq!(code, 2);
+    assert_eq!(conflict["status"], "conflict");
+    assert_eq!(conflict["plan_revision"], 1);
+    let (code, _, stderr) = plan_cli(&socket, &["clear", "--account", "missing"]).await;
+    assert_eq!(code, 1);
+    assert!(stderr.contains("unknown_account"), "{stderr}");
+    let (code, cleared, _) = plan_cli(&socket, &["clear", "--account", "fixture"]).await;
+    assert_eq!(code, 0);
+    assert_eq!(cleared["plan_revision"], 2);
+    assert_eq!(cleared["previous"]["price_usd"], 200.0);
+    let after = request(&socket, "snapshot").await;
+    assert_eq!(after["result"]["accounts"][0].get("plan"), None);
+
+    let (code, audit, _) = plan_cli(&socket, &["audit", "--limit", "1"]).await;
+    assert_eq!(code, 0);
+    assert_eq!(audit["entries"][0]["action"], "clear");
+    assert_eq!(audit["entries"][0]["actor_uid"], uid);
+    let before = audit["next_before"].as_i64().unwrap().to_string();
+    let (_, older, _) = plan_cli(&socket, &["audit", "--before", &before]).await;
+    assert_eq!(older["entries"][0]["action"], "set");
+    assert_eq!(older["entries"][0]["new"]["note"], "Max");
+    assert_eq!(older["next_before"], Value::Null);
+    stop(&mut child).await;
+}
+
 /// Owner priority over the socket and CLI: an exclusion blocks the provider in the
 /// pace order at once, a stale revision conflicts, and every change is audited.
 #[tokio::test]

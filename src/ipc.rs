@@ -1,7 +1,7 @@
 //! Bounded local IPC authenticated by operating-system credentials. Reads are open to
 //! allowed peers; ingestion, redemption requests and launcher steps have their own grants.
-//! Priority writes reach the service with the peer UID, which it checks against
-//! the configured writers.
+//! Priority and plan writes reach the service with the peer UID, which it checks
+//! against the configured writers.
 //!
 //! The socket directory and service UID are trusted administration boundaries.
 //! Callers must signal shutdown and await `serve`; dropping its future is not a
@@ -51,7 +51,8 @@ pub(crate) struct Request {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation: Option<Value>,
-    /// Redemption target account, or the account whose request a launcher claims.
+    /// Redemption target account, the account whose request a launcher claims,
+    /// or the account targeted by `plan_set` or `plan_clear`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
     /// Inventory credit to redeem.
@@ -87,6 +88,15 @@ pub(crate) struct Request {
     /// Audit cursor: return entries with a smaller `id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before: Option<i64>,
+    /// Price in US dollars of `plan_set`, above zero with at most two decimals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_usd: Option<f64>,
+    /// Billing period of `plan_set`: `month`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period: Option<String>,
+    /// Optional short owner note of `plan_set`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// Authenticated peer UID, set by the server after accepting the connection.
     #[serde(skip)]
     pub peer_uid: Option<u32>,
@@ -112,6 +122,26 @@ impl Request {
             && self.expected_revision.is_none()
             && self.limit.is_none()
             && self.before.is_none()
+            && self.unplanned()
+    }
+
+    /// True when none of the plan-only fields is present.
+    fn unplanned(&self) -> bool {
+        self.price_usd.is_none() && self.period.is_none() && self.note.is_none()
+    }
+
+    /// True when no read or ingest field is present.
+    fn unscoped(&self) -> bool {
+        self.accounts.is_empty() && self.model.is_none() && self.observation.is_none()
+    }
+
+    /// True when no priority value field is present.
+    fn unprioritized_only(&self) -> bool {
+        self.provider.is_none()
+            && self.multiplier.is_none()
+            && self.excluded.is_none()
+            && self.expiry.is_none()
+            && self.reason.is_none()
     }
 
     /// True when no read, ingest or redemption field other than `request_id` is present.
@@ -121,11 +151,11 @@ impl Request {
             && self.credit_id.is_none()
             && self.outcome.is_none()
     }
+}
 
-    /// True when no read or ingest field is present.
-    fn unscoped(&self) -> bool {
-        self.accounts.is_empty() && self.model.is_none() && self.observation.is_none()
-    }
+/// Whether a borrowed identifier is short and free of control characters.
+fn short_id(value: &str) -> bool {
+    short_text(&Some(value.to_owned()))
 }
 
 /// Bounds an identifier field before the application interprets it.
@@ -155,6 +185,8 @@ fn mutating_method(method: &str) -> bool {
             | "redeem_report"
             | "priority_set"
             | "priority_clear"
+            | "plan_set"
+            | "plan_clear"
     )
 }
 
@@ -268,9 +300,43 @@ fn validate_request(request: &Request) -> Result<(), &'static str> {
         "redeem_reset_credit" | "redeem_status" | "redeem_claim" | "redeem_report" => {
             return Err("invalid_request");
         }
+        "plan_list" if request.plain() && request.unscoped() => return Ok(()),
+        "plan_audit"
+            if request.unscoped()
+                && request.priority_only()
+                && request.unprioritized_only()
+                && request.unplanned()
+                && request.limit.is_none_or(|limit| limit >= 1)
+                && request.before.is_none_or(|before| before >= 1) =>
+        {
+            return Ok(());
+        }
+        "plan_set" | "plan_clear"
+            if request.unscoped()
+                && request.credit_id.is_none()
+                && request.outcome.is_none()
+                && request.unprioritized_only()
+                && short_text(&request.account)
+                && short_text(&request.request_id)
+                && request.expected_revision.is_some()
+                && request.limit.is_none()
+                && request.before.is_none()
+                && ((request.method == "plan_clear" && request.unplanned()) || {
+                    request.method == "plan_set"
+                        && request.price_usd.is_some()
+                        && request.period.as_deref().is_some_and(short_id)
+                        && request.note.as_ref().is_none_or(|note| note.len() <= 1024)
+                }) =>
+        {
+            return Ok(());
+        }
+        "plan_list" | "plan_audit" | "plan_set" | "plan_clear" => {
+            return Err("invalid_request");
+        }
         "priority_list" if request.plain() && request.unscoped() => return Ok(()),
         "priority_audit"
             if request.priority_only()
+                && request.unplanned()
                 && request.request_id.is_none()
                 && request.provider.is_none()
                 && request.multiplier.is_none()
@@ -285,6 +351,7 @@ fn validate_request(request: &Request) -> Result<(), &'static str> {
         }
         "priority_set"
             if request.priority_only()
+                && request.unplanned()
                 && short_text(&request.provider)
                 && short_text(&request.request_id)
                 && short_text(&request.expiry)
@@ -301,6 +368,7 @@ fn validate_request(request: &Request) -> Result<(), &'static str> {
         }
         "priority_clear"
             if request.priority_only()
+                && request.unplanned()
                 && short_text(&request.provider)
                 && short_text(&request.request_id)
                 && request.expected_revision.is_some()
@@ -1060,6 +1128,62 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// Plan methods reach the handler with the peer UID; their field sets are exact.
+    #[tokio::test]
+    async fn plan_requests_carry_peer_uid_and_exact_fields() {
+        let id = "11111111-1111-4111-8111-111111111111";
+        let (mut client, server) = UnixStream::pair().expect("socket pair");
+        let handler = Arc::new(|request: Request| {
+            Reply::ok(serde_json::json!({"method":request.method,"peer":request.peer_uid}))
+        });
+        let (_stop, receiver) = watch::channel(false);
+        let task = tokio::spawn(connection(server, handler, receiver, 4242, false, false));
+        let set = serde_json::json!({"version":1,"method":"plan_set","account":"acct-a",
+            "price_usd":20.0,"period":"month","note":"Max","expected_revision":0,"request_id":id});
+        client
+            .write_all(format!("{set}\n").as_bytes())
+            .await
+            .expect("write");
+        let frame = read_frame(&mut client, MAX_REPLY).await.expect("reply");
+        let reply: Value = serde_json::from_slice(&frame).expect("reply JSON");
+        assert_eq!(
+            reply["result"],
+            serde_json::json!({"method":"plan_set","peer":4242})
+        );
+        task.await.expect("joined").expect("clean connection");
+        assert!(mutating_method("plan_set") && mutating_method("plan_clear"));
+        for good in [
+            serde_json::json!({"version":1,"method":"plan_list"}),
+            serde_json::json!({"version":1,"method":"plan_audit","limit":10,"before":5}),
+            serde_json::json!({"version":1,"method":"plan_set","account":"acct-a","price_usd":20.0,
+                "period":"month","expected_revision":0,"request_id":id}),
+            serde_json::json!({"version":1,"method":"plan_clear","account":"acct-a",
+                "expected_revision":0,"request_id":id}),
+        ] {
+            let request: Request = serde_json::from_value(good).expect("request shape");
+            assert_eq!(validate_request(&request), Ok(()));
+        }
+        for bad in [
+            serde_json::json!({"version":1,"method":"plan_list","account":"acct-a"}),
+            serde_json::json!({"version":1,"method":"plan_audit","price_usd":20.0}),
+            serde_json::json!({"version":1,"method":"plan_audit","limit":0}),
+            serde_json::json!({"version":1,"method":"plan_set","account":"acct-a","period":"month",
+                "expected_revision":0,"request_id":id}),
+            serde_json::json!({"version":1,"method":"plan_set","account":"acct-a","price_usd":20.0,
+                "expected_revision":0,"request_id":id}),
+            serde_json::json!({"version":1,"method":"plan_clear","account":"acct-a","price_usd":20.0,
+                "expected_revision":0,"request_id":id}),
+            serde_json::json!({"version":1,"method":"plan_set","account":"acct-a","price_usd":20.0,
+                "period":"month","provider":"glm","expected_revision":0,"request_id":id}),
+            serde_json::json!({"version":1,"method":"priority_set","account":"acct-a","provider":"glm",
+                "excluded":true,"expiry":"day","expected_revision":0,"request_id":id}),
+            serde_json::json!({"version":1,"method":"snapshot","price_usd":20.0}),
+        ] {
+            let request: Request = serde_json::from_value(bad).expect("request shape");
+            assert_eq!(validate_request(&request), Err("invalid_request"));
+        }
     }
 
     /// Redemption methods need their own grant; launcher methods need the owner UID.
