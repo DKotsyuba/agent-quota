@@ -58,7 +58,8 @@ Design for Agent Quota, Agent Run, model-tiers and Agent Hub. Thresholds and wir
 
 ## Quota metric and states
 
-At `evaluated_at` let `R` be the fresh remaining percentage (0–100), `H` hours
+At `evaluated_at` let `R` be the effective remaining percentage, `A` the spendable
+allowance in percentage points, `H` hours
 until the future reset and `D` full cycle hours. Use 5h, 168h and a provider-supplied
 monthly duration when available, otherwise a marked 30-day estimate. Accept up
 to 2% clock tolerance (up to 31 days for the monthly estimate). Bound the time
@@ -67,14 +68,14 @@ period yields unknown pace. Do not infer a period from one observation.
 
 ```text
 time_share = min(1, H / D)
-even_remaining_pct = 100 * time_share
+even_remaining_pct = A * time_share
 pace_ratio = R / even_remaining_pct
 surplus_pp = R - even_remaining_pct
 projected_left_pp = R - burn_pp_per_hour * H
 ```
 
 Publish only finite results. A negative signed projection means run-out before
-reset. Show physical leftover as max(0, projected_left_pp). Compute run-out time
+reset. Show spendable leftover as max(0, projected_left_pp). Compute run-out time
 with positive burn only. Use Quota's existing projection evidence rule (at least
 one hour of valid same-cycle history). Present thin or missing history as an
 unknown projection. Fresh, complete balance and reset evidence can still yield
@@ -85,8 +86,12 @@ burn or conserve by ratio. Mark that decision as balance-only.
 | Exhausted | Active exhaustion latch or fresh 0% | Follow existing latch validity. At an elapsed reset, wait for fresh evidence. |
 | Conserve | Negative reliable projection, or ratio ≤0.75 | Exit when ratio ≥0.90 and any currently reliable projection is ≥0. A newly negative projection takes effect immediately. |
 | Burn | Ratio ≥1.30 and surplus ≥5 pp, with no negative reliable projection | Hold while ratio >1.15 and surplus ≥3 pp, unless conserve or exhausted applies. |
-| Steady | Remaining fresh, pace-computable cases | Use the entry thresholds for transitions. |
+| Steady | Fresh balance ≥99.5% and no reset (`idle_window`), or other fresh pace-computable cases | Use the entry thresholds for transitions. |
 | Unknown | Missing, stale, future-dated, expired or unusable balance/reset/period data | No positive priority. Preserve the reason, last observation and any active latch. |
+
+An idle window has time share 1, even balance 100%, ratio raw remaining / 100,
+surplus raw remaining − 100 pp, and score 1. It has no reset projection. A
+missing reset below 99.5% still yields `missing_reset` for positive balances.
 
 Order the tests as exhaustion, unknown, conserve, burn, steady. Keep the prior
 state per exact physical window and reset cycle on accepted observations; use it
@@ -114,12 +119,19 @@ windows for evidence. A steady 5h window permits a weekly burn. An exhausted
 5h window or a conserving monthly window can bind even when the weekly balance
 would otherwise justify burn.
 
-Apply the Claude owner reserve independently of pace. Use the fresh
+Apply the Claude owner reserve to pace and the new-start gate. Use the fresh
 `weekly_all` counter for the Claude subscription, including access via aliases
 and every Claude row drawing from it. Block new starts at raw remaining ≤10%.
 If its current value cannot be verified, give no “use now” recommendation for
 that subscription. Show raw percentage and headroom above the reserve
-separately. Pace uses the physical balance, so the 13% window can still be burn.
+separately. For shared Claude weekly pace, use max(raw remaining − 10, 0)
+and an allowance of 90 pp. Use that spendable balance for ratio, surplus and
+projection. Other windows use a 100 pp allowance. For a model-scoped window
+with a fresh governing shared counter of the same account and window period
+(including 5h or 7d), cap its balance at the lowest shared spendable balance.
+Use the capped balance for the model pace and projection. Publish raw
+`remaining_percent`, `effective_remaining_percent`, `reserve_adjusted`, and
+`capped_by` with the exact shared window reference in the account snapshot.
 Recheck before each new launch. A single launch can consume more than the
 remaining headroom and concurrent starts can see the same observation. This
 policy governs starts against observed quota. A hard consumption guarantee
@@ -132,7 +144,7 @@ paid/reset credits separate from pace. Fresh post-reset observations rank normal
 
 | Illustrative window | Even-use balance | Ratio | Result |
 | --- | ---: | ---: | --- |
-| Claude 7d, 13% with 9h left | 5.36% | 2.43 | Burn if other windows permit. At 0.3 pp/h, ~10.3% remains at reset, ~3 pp above reserve now and ~0.3 pp projected above it. |
+| Claude 7d, 13% with 9h left | 4.82% | 0.62 | Conserve. There are 3 pp above reserve now and 0.3 pp projected above it at 0.3 pp/h. |
 | GLM 7d, 74% with ~48h left | 28.57% | 2.59 | Burn given a nonnegative or unknown projection. Applies only to listed GLM rows. |
 | Codex 7d, 95% with ~6.5d left | 92.86% | 1.02 | Steady given a nonnegative or unknown projection. |
 | OpenCode Go monthly, 3% with ~21d left | ~70% | ~0.04 | Conserve even if 5h and 7d have room. |
@@ -155,7 +167,7 @@ contract and compatible rollout.
 | Scope | Required pace data |
 | --- | --- |
 | Result | `source_epoch`, `revision`, `config_revision`, `priority_revision` (0 before manual controls), `evaluated_at`, `coverage`, `reevaluate_at` |
-| Window | Exact identity internally, safe window label and scope publicly, `observed_at`, `valid_until`, `reset_at`, `remaining_percent`, `period_seconds`, `period_basis`, `time_share`, `even_remaining_percent`, `pace_ratio`, `surplus_pp`, `burn_percent_per_hour`, `projected_left_pp`, `projection_status`, `pace_state`, `reason_code` |
+| Window | Exact identity internally, safe window label and scope publicly, `observed_at`, `valid_until`, `reset_at`, `remaining_percent`, `effective_remaining_percent`, `reserve_adjusted`, `capped_by` (snapshot only), `period_seconds`, `period_basis`, `time_share`, `even_remaining_percent`, `pace_ratio`, `surplus_pp`, `burn_percent_per_hour`, `projected_left_pp`, `projection_status`, `pace_state`, `reason_code` |
 | Binding/model in snapshot | Exact provider, account and offered/native model identity, all governing window references, `binding_window`, `pace_state`, `eligibility`, `reason_code`, `base_score`, `effective_multiplier`, `effective_score`, `valid_until`, applicable reserve and priority expiry |
 | Model/provider in capacity | Same safe decision details from the winning binding, ordered model summaries and provider best eligible model, no account, pool, binding or credential IDs. Include this projection in the full pace snapshot for Hub's single-read view. |
 
@@ -199,9 +211,9 @@ producer revision tuple from a changing evaluation time.
 - Example A section with compatible Opus and Codex rows and current Claude authorization.
 
 ```text
-A · use now claude / claude-opus-5-5 / xhigh — burn 7d, 13% left, reset in 9h, 3 pp above reserve
-A · next codex / gpt-6.2-sol / xhigh — steady 7d, 95% left, reset in 6d 12h
+A · use now codex / gpt-6.2-sol / xhigh — steady 7d, 95% left, reset in 6d 12h
 A · next codex / gpt-6.2-astra / medium — steady 7d, same pace, tier order
+A · next claude / claude-opus-5-5 / xhigh — conserve 7d, 13% left, reset in 9h, 3 pp above reserve
 A · skip claude / claude-fable-5-2 / medium — Fable fallback only, another A row fits
 ```
 
@@ -216,9 +228,9 @@ bounded unavailable notice with coverage or legacy data explicitly labeled.
 
 ```text
 Quota update · provider capacity order by pace (highest first, resets UTC, choose within tier).
-claude · 2.350 burn 7d 13% · reset <UTC time> (~9h) · owner reserve 10% (3 pp headroom)
 glm · 2.136 burn 7d 74% · reset <UTC time> (~2d)
 codex · 1.000 steady 7d 95% · reset <UTC time> (~6d 12h)
+claude · 0.656 conserve 7d 13% · reset <UTC time> (~9h) · owner reserve 10% (3 pp headroom)
 opencode-go · 0.511 conserve monthly 3% · reset <UTC time> (~3w)
 ```
 
@@ -245,7 +257,7 @@ priority color, with the percent, reset, pace marker, surplus and forecast.
 Steady is neutral, conserve amber with its reason, exhausted red, stale and
 unknown muted with evidence age. Keep warning color for genuine run-out and
 show independent owner reserve and exclusion labels. For Claude 13% in 9h
-show burn, ~8 pp above even pace, “хватит до сброса” with sufficient history
+show conserve, ~1.82 pp below spendable even pace, “хватит до сброса” with sufficient history
 and 3 pp above owner reserve. Hide the legacy orange “Средний” badge in the
 primary pace display. Older services can show balance, freshness and a clearly
 labeled legacy forecast. Accessible text and indicators carry every state.

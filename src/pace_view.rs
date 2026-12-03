@@ -45,6 +45,8 @@ pub(crate) struct PaceWindowView {
     pub last_remaining_percent: Option<f64>,
     /// Whether an active exhaustion latch governs this exact window.
     pub latched: bool,
+    /// Exact shared window that reduced this model window's spendable balance.
+    pub capped_by: Option<WindowRef>,
     #[serde(flatten)]
     pub pace: WindowPace,
 }
@@ -108,6 +110,10 @@ pub(crate) struct SafeWindow {
     pub pace_state: PaceState,
     pub reason_code: String,
     pub remaining_percent: Option<f64>,
+    /// Fresh balance after the owner reserve or shared window cap.
+    pub effective_remaining_percent: Option<f64>,
+    /// Whether this window protects the Claude weekly owner allowance.
+    pub reserve_adjusted: bool,
     pub last_remaining_percent: Option<f64>,
     pub reset_at: Option<f64>,
     pub observed_at: Option<f64>,
@@ -137,6 +143,8 @@ impl SafeWindow {
             pace_state: pace.pace_state,
             reason_code: pace.reason_code.into(),
             remaining_percent: pace.remaining_percent,
+            effective_remaining_percent: pace.effective_remaining_percent,
+            reserve_adjusted: pace.reserve_adjusted,
             last_remaining_percent: view.last_remaining_percent,
             reset_at: view.reset_at,
             observed_at: view.observed_at,
@@ -435,6 +443,7 @@ pub(crate) fn validate(capacity: &PaceCapacity) -> Result<(), &'static str> {
         text(&window.reason_code)
             && matches!(window.scope.as_str(), "shared" | "model")
             && percent(window.remaining_percent)
+            && percent(window.effective_remaining_percent)
             && percent(window.last_remaining_percent)
             && optional_time(window.reset_at)
             && optional_time(window.observed_at)
@@ -653,7 +662,8 @@ fn digest(capacity: &PaceCapacity) -> Option<[u8; 32]> {
         })
         .collect();
     let bytes = serde_json::to_vec(&(
-        "pace-v1",
+        "pace",
+        capacity.pace_policy_version,
         &capacity.coverage.state,
         capacity.priority_revision,
         providers,
@@ -749,6 +759,7 @@ mod tests {
                 valid_until: Some(NOW + 900.0),
                 burn_percent_per_hour: burn,
                 burn_span_seconds: burn.map(|_| 2.0 * HOUR),
+                reserve_adjusted: lane == "secondary" && name == "seven_day",
                 ..Default::default()
             },
             NOW,
@@ -769,6 +780,7 @@ mod tests {
             reset_at: Some(reset),
             last_remaining_percent: Some(remaining),
             latched: false,
+            capped_by: None,
             pace,
         }
     }
@@ -936,9 +948,9 @@ mod tests {
         assert_eq!(
             order,
             [
-                ("claude", Some(2.35)),
                 ("glm", Some(2.136)),
                 ("codex", Some(1.0)),
+                ("claude", Some(0.656)),
                 ("opencode-go", Some(0.511))
             ]
         );
@@ -952,9 +964,9 @@ mod tests {
             block.text,
             concat!(
                 "Quota update · provider capacity order by pace (highest first, resets UTC, choose within tier).\n",
-                "claude · 2.350 burn 7d 13% · reset 21:00 (~9h) · owner reserve 10% (3 pp headroom)\n",
                 "glm · 2.136 burn 7d 74% · reset 04.12 12:00 (~2d)\n",
                 "codex · 1.000 steady 5h 100% · reset 17:00 (~5h)\n",
+                "claude · 0.656 conserve 7d 13% · reset 21:00 (~9h) · owner reserve 10% (3 pp headroom)\n",
                 "opencode-go · 0.511 conserve monthly 3% · reset 23.12 12:00 (~3w)"
             )
         );
@@ -981,7 +993,7 @@ mod tests {
         for (pointer, value) in [
             ("/providers/0/models/0/pace_state", json!("steady")),
             ("/providers/0/models/0/eligibility", json!("blocked")),
-            ("/providers/0/models/0/reserve/status", json!("blocked")),
+            ("/providers/2/models/0/reserve/status", json!("blocked")),
             (
                 "/providers/0/models/0/binding_window/reset_at",
                 json!(NOW + 1.0),
@@ -1009,7 +1021,7 @@ mod tests {
         let mut windows = vec![
             window("primary", "five_hour", 80.0, 3.0, None),
             window("secondary", "seven_day", 13.0, 9.0, None),
-            window("model:fable", "seven_day", 30.0, 9.0, None),
+            window("model:fable", "seven_day", 2.0, 9.0, None),
         ];
         windows[2].models = Some(BTreeSet::from(["fable".into()]));
         let mut account = account("a1", "claude", &["opus", "sonnet"], windows.clone(), true);
@@ -1024,12 +1036,12 @@ mod tests {
         let lines: Vec<_> = text.lines().collect();
         assert!(lines[0].ends_with("Quota coverage: partial."));
         assert!(
-            lines[1].starts_with("claude · fable 3.839 burn scoped 7d 30%"),
+            lines[1].starts_with("claude · opus/sonnet 0.656 conserve 7d 13%"),
             "{}",
             lines[1]
         );
         assert!(
-            lines[1].contains(" | opus/sonnet 2.350 burn 7d 13%"),
+            lines[1].contains(" | fable 0.593 conserve scoped 7d 2%"),
             "{}",
             lines[1]
         );
@@ -1151,7 +1163,7 @@ mod tests {
             lines,
             [
                 "glm · unknown 7d (stale: 2h old, last 40%) · reset 03.12 18:00 (~1d 6h)",
-                "claude · blocked (owner reserve) burn 7d 8% · reset 16:00 (~4h) · owner reserve 10% (-2 pp headroom)",
+                "claude · blocked (owner reserve) conserve 7d 8% · reset 16:00 (~4h) · owner reserve 10% (-2 pp headroom)",
                 "codex · exhausted 5h · reset 14:00 (~2h)",
             ]
         );
