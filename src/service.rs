@@ -1567,12 +1567,19 @@ instance = "fixture-instance"
     #[test]
     fn pace_reads_idle_and_cap_claude_windows() {
         let (_root, engine) = pace_engine();
-        const ALL: &[&str] = &["opus", "sonnet", "fable"];
+        // Live naming: the lane carries the family, memberships carry native ids.
+        const ALL: &[&str] = &["opus", "sonnet", "claude-fable-5-2"];
         let reset = Some(PACE_NOW + 3.0 * 3600.0);
         let windows = [
             ("primary", "five_hour", ALL, 100.0, None),
             ("secondary", "seven_day", ALL, 11.0, reset),
-            ("model:fable", "seven_day", &["fable"][..], 33.0, reset),
+            (
+                "model:fable",
+                "seven_day",
+                &["claude-fable-5-2"][..],
+                33.0,
+                reset,
+            ),
         ];
         for at in [PACE_NOW - 7200.0, PACE_NOW] {
             pace_record(&engine, "claude-acct", &windows, json!({}), at);
@@ -2279,7 +2286,14 @@ fn pace_windows(
                 shared.scope == "shared"
                     && shared.window == window.window
                     && shared.pace.pace_state != pace::PaceState::Unknown
-                    && governs(&shared.models, &shared.lane, model)
+                    // The lane names the model family (`model:fable`) while membership
+                    // lists native ids, so either name may identify the governed model.
+                    && (governs(&shared.models, &shared.lane, model)
+                        || window.models.as_ref().is_some_and(|models| {
+                            models
+                                .iter()
+                                .any(|native| governs(&shared.models, &shared.lane, native))
+                        }))
             })
             .filter_map(|shared| {
                 shared
