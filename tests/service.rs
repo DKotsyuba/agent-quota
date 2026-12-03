@@ -317,7 +317,7 @@ source = "fixture-source"
         assert!(output.status.success());
         let pace: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(pace["schema_version"], 1);
-        assert_eq!(pace["pace_policy_version"], 2);
+        assert_eq!(pace["pace_policy_version"], 1);
         assert_eq!(pace["priority_revision"], 0);
         assert!(pace[method_key].is_array(), "{pace}");
     }
@@ -694,7 +694,7 @@ async fn hook_context_reinjects_only_for_changed_session_context() {
             "surplus_pp":remaining - 10.0,"burn_percent_per_hour":null,"projected_left_pp":null,
             "projection_status":"insufficient_history","decision_basis":"balance_only",
             "runout_at":null,"base_score":1.0});
-        json!({"version":1,"result":{"schema_version":1,"pace_policy_version":2,
+        json!({"version":1,"result":{"schema_version":1,"pace_policy_version":1,
         "source_epoch":"e","revision":1,"config_revision":"c","priority_revision":0,
         "evaluated_at":1000.0,"reevaluate_at":1300.0,
         "coverage":{"state":"complete","incomplete":false},"providers":[{"provider":"codex",

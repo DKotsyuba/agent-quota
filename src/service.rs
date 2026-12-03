@@ -1646,7 +1646,7 @@ instance = "fixture-instance"
         );
         let snapshot = engine.pace_snapshot_at(&[], None, PACE_NOW).unwrap();
         assert_eq!(snapshot["schema_version"], 1);
-        assert_eq!(snapshot["pace_policy_version"], 2);
+        assert_eq!(snapshot["pace_policy_version"], 1);
         assert_eq!(snapshot["priority_revision"], 0);
         let opus = pace_binding_of(&snapshot, "opus");
         assert_eq!(opus["pace_state"], "conserve");

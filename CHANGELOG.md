@@ -3,6 +3,7 @@
 ## 0.4.4
 
 - Recognize idle quota windows, pace Claude shared weekly quota above the owner reserve, and cap model windows by their shared allowance.
+- Pace policy stays 1: the new window fields (`effective_remaining_percent`, `reserve_adjusted`, `capped_by`) are additive, so existing Run and Hub readers keep working.
 
 ## 0.4.3
 

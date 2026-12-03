@@ -12,7 +12,7 @@ use std::cmp::Ordering;
 /// Wire schema of the `pace_snapshot` and `pace_capacity` results.
 pub(crate) const SCHEMA_VERSION: u8 = 1;
 /// Version of the thresholds, scores and reserve rule below.
-pub(crate) const POLICY_VERSION: u8 = 2;
+pub(crate) const POLICY_VERSION: u8 = 1;
 /// Owner reserve of the shared Claude weekly window: no new start at or below it.
 pub(crate) const OWNER_RESERVE_PERCENT: f64 = 10.0;
 /// Upper bound between pace evaluations while scores drift with time.

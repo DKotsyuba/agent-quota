@@ -1068,7 +1068,7 @@ mod tests {
         let base = serde_json::to_value(rank(&config, &refs, meta("complete"))).unwrap();
         for (pointer, value, reason) in [
             ("/schema_version", json!(2), "unsupported pace version"),
-            ("/pace_policy_version", json!(1), "unsupported pace version"),
+            ("/pace_policy_version", json!(2), "unsupported pace version"),
             (
                 "/providers/0/models/0/pace_state",
                 json!("hot"),

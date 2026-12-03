@@ -156,7 +156,7 @@ paid/reset credits separate from pace. Fresh post-reset observations rank normal
 Keep protocol envelope v1, `snapshot` schema 2 and `capacity` schema 1 with
 their existing fields, order, scores and credit meanings. Add opt-in reads
 `pace_snapshot` and `pace_capacity`, each with `schema_version: 1` and
-`pace_policy_version: 2`. Reuse snapshot/capacity scope, byte limits, safe errors
+`pace_policy_version: 1`. Reuse snapshot/capacity scope, byte limits, safe errors
 and one transaction/config revision/evaluation clock per response. Expose via
 `agent-quota limits --pace` and `capacity --pace`. Pace consumers validate
 required fields, enum values, finite values and timestamps. Unknown versions

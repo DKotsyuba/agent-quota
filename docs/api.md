@@ -249,7 +249,7 @@ adapter. This ranking has no redemption or spending effect.
 ## Pace reads
 
 `pace_snapshot` and `pace_capacity` are opt-in reads added within protocol
-version 1. Their results carry `schema_version: 1` and `pace_policy_version: 2`;
+version 1. Their results carry `schema_version: 1` and `pace_policy_version: 1`;
 a service older than these methods answers `unsupported_method`. They use the
 scope, byte limits and safe errors of `snapshot` and `capacity` respectively,
 and evaluate one store read, configuration revision and clock per response. The
@@ -349,7 +349,7 @@ account-free projection below over the same accounts.
 `coverage` (`state`, `incomplete`) and `providers`:
 
 ```json
-{"schema_version":1,"pace_policy_version":2,"source_epoch":"...","revision":12,
+{"schema_version":1,"pace_policy_version":1,"source_epoch":"...","revision":12,
  "config_revision":"...","priority_revision":0,"evaluated_at":1796212800.0,
  "reevaluate_at":1796213100.0,"coverage":{"state":"complete","incomplete":false},
  "providers":[{"provider":"claude","score":0.656,"pace_state":"conserve","eligibility":"eligible",
