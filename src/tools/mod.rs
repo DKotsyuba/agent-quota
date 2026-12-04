@@ -5,7 +5,7 @@ use crate::{
     quota::{CreditBalance, ResetCreditSnapshot},
     response::Templates,
 };
-use mcp_presentation::Renderer;
+use agent_mcp_presentation::Renderer;
 use rmcp::model::{CallToolResult, ContentBlock};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

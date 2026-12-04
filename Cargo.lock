@@ -3,14 +3,24 @@
 version = 4
 
 [[package]]
+name = "agent-mcp-presentation"
+version = "0.1.0"
+source = "git+https://github.com/DKotsyuba/agent-mcp-libs?rev=bab67012f88415827031f34c1d8fac1ebb94f0f8#bab67012f88415827031f34c1d8fac1ebb94f0f8"
+dependencies = [
+ "minijinja",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "agent-quota"
 version = "0.5.0"
 dependencies = [
+ "agent-mcp-presentation",
  "clap",
  "family-delivery",
  "fs2",
  "libc",
- "mcp-presentation",
  "minijinja",
  "rmcp",
  "rusqlite",
@@ -584,15 +594,6 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
-
-[[package]]
-name = "mcp-presentation"
-version = "0.5.0"
-dependencies = [
- "minijinja",
- "serde",
- "serde_json",
-]
 
 [[package]]
 name = "memchr"
