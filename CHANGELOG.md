@@ -7,6 +7,11 @@
 - MCP text presentation now comes from the shared library `agent-mcp-presentation`
   (github.com/DKotsyuba/agent-mcp-libs, pinned by commit) instead of the private
   copy `crates/mcp-presentation`; rendered output is unchanged.
+- Delivery (package, verify, install, rollback) now comes from the shared library
+  `agent-mcp-delivery` (same source, pinned by commit) instead of the private copy
+  `crates/family-delivery`; delivery checks are consumer-owned in `tests/delivery.rs` and
+  existing installations keep upgrading and rolling back, with stricter refusal of layout
+  drift (see README "Existing installation: preflight and recovery").
 
 ## 0.5.0
 

@@ -569,6 +569,33 @@ impl ServerHandler for Handler {
         Ok(reply.into())
     }
 }
+/// The product's current on-disk state schema (`state/v1`). Packaging stamps
+/// it into new manifests; keep it in lockstep with the store layout. xtask
+/// and the delivery tests read this declaration from the source.
+pub const CURRENT_STATE_SCHEMA: u32 = 1;
+
+/// The Rust target triple of this running binary: the two targets the
+/// bootstrap installer downloads. A bundle for another target is refused.
+fn running_target() -> Result<&'static str, String> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => Ok("aarch64-apple-darwin"),
+        ("linux", "x86_64") => Ok("x86_64-unknown-linux-gnu"),
+        (os, arch) => Err(format!("unsupported installation target: {os}/{arch}")),
+    }
+}
+
+/// Installation policy: this product, the running binary's target, exact 0755
+/// executables and no automatic lock recovery.
+fn delivery_options() -> Result<agent_mcp_delivery::InstallOptions<'static>, String> {
+    Ok(agent_mcp_delivery::InstallOptions {
+        product: env!("CARGO_PKG_NAME"),
+        target: running_target()?,
+        current_state_schema: CURRENT_STATE_SCHEMA,
+        respect_executable_umask: false,
+        recreate_missing_lock: false,
+    })
+}
+
 #[allow(clippy::print_stdout, reason = "Explicit CLI branch, never MCP output")]
 fn print_json(value: impl serde::Serialize) -> ExitCode {
     match serde_json::to_string_pretty(&value) {
@@ -1361,7 +1388,10 @@ async fn main() -> ExitCode {
             bundle,
             home,
             bin_dir,
-        } => match family_delivery::install(&bundle, &home, &bin_dir) {
+        } => match delivery_options().and_then(|options| {
+            agent_mcp_delivery::install(&bundle, &home, &bin_dir, options)
+                .map_err(|e| e.to_string())
+        }) {
             Ok(m) => print_json(m),
             Err(e) => {
                 eprintln!("install: {e}");
@@ -1375,7 +1405,10 @@ async fn main() -> ExitCode {
                     home,
                     bin_dir,
                 },
-        } => match family_delivery::use_version(&home, &bin_dir, &version) {
+        } => match delivery_options().and_then(|options| {
+            agent_mcp_delivery::use_version(&home, &bin_dir, &version, options)
+                .map_err(|e| e.to_string())
+        }) {
             Ok(m) => print_json(m),
             Err(e) => {
                 eprintln!("activate: {e}");
