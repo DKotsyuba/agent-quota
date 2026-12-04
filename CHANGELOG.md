@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- MCP text presentation now comes from the shared library `agent-mcp-presentation`
+  (github.com/DKotsyuba/agent-mcp-libs, pinned by commit) instead of the private
+  copy `crates/mcp-presentation`; rendered output is unchanged.
+
 ## 0.5.0
 
 ### Added
