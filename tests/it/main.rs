@@ -5,6 +5,8 @@
 mod assets;
 #[path = "../collectors.rs"]
 mod collectors;
+#[path = "../delivery.rs"]
+mod delivery;
 #[path = "../install.rs"]
 mod install;
 #[path = "../owner_launcher.rs"]

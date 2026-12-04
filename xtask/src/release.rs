@@ -1,7 +1,8 @@
 //! Explicit release operations. Local preparation never commits, tags or pushes.
+use crate::current_state_schema;
 use crate::{Project, Result, capture, json, notices, run, text};
+use agent_mcp_delivery::{Manifest, verify};
 use clap::Subcommand;
-use family_delivery::{Manifest, verify};
 use serde_json::Value;
 use std::{
     fs::{self, OpenOptions},
@@ -49,7 +50,10 @@ fn repo_valid(repo: &str) -> bool {
 fn checksum_lines(assets: &[(&str, &Path)]) -> Result<String> {
     let mut sums = String::new();
     for (name, file) in assets {
-        sums.push_str(&format!("{}  {name}\n", family_delivery::digest(file)?.1));
+        sums.push_str(&format!(
+            "{}  {name}\n",
+            agent_mcp_delivery::digest(file)?.1
+        ));
     }
     Ok(sums)
 }
@@ -143,7 +147,8 @@ fn prepare(project: &Project, version: &str, apply: bool) -> Result<()> {
 }
 fn publish(project: &Project, directory: PathBuf) -> Result<()> {
     let directory = fs::canonicalize(directory)?;
-    let m = verify(&directory)?;
+    let schema = current_state_schema(&project.root)?;
+    let m = verify(&directory, schema)?;
     let tag = format!("v{}", m.version);
     let repo = project.family["repository"]
         .as_str()
@@ -233,7 +238,7 @@ fn publish(project: &Project, directory: PathBuf) -> Result<()> {
             return Err("supply-chain or shipped-binary acceptance failed".into());
         }
     }
-    if verify(&directory)? != m {
+    if verify(&directory, schema)? != m {
         return Err("payload changed after acceptance".into());
     }
     let changelog = fs::read_to_string(project.root.join("CHANGELOG.md"))?;
@@ -307,7 +312,7 @@ fn publish(project: &Project, directory: PathBuf) -> Result<()> {
             "release-manifest.json",
         ],
     )?;
-    if verify(&verify_dir)? != m {
+    if verify(&verify_dir, schema)? != m {
         return Err("uploaded payload differs; draft left unpublished".into());
     }
     let bootstrap_dir = project
@@ -438,7 +443,7 @@ fn wait(
             remaining()?,
         )?;
         let m: Manifest = serde_json::from_slice(&bytes)?;
-        m.validate()?;
+        m.validate(current_state_schema(&project.root)?)?;
         if m.source_commit != commit || format!("v{}", m.version) != tag {
             return Err("release manifest identity mismatch".into());
         }
@@ -532,7 +537,7 @@ fn wait(
             ],
             remaining()?,
         )?;
-        if verify(&dir)? != m {
+        if verify(&dir, current_state_schema(&project.root)?)? != m {
             return Err("downloaded bytes differ from observed manifest".into());
         }
         let event = json!({"schema_version":1,"status":"published","repo":repo,"tag":tag,"commit":commit,"run_id":run_id,"run_attempt":m.run_attempt,"verified_assets":[m.binary,"release-manifest.json"],"artifact_integrity":"verified","provenance_verification":"not_performed","installed":false,"agent_awakened":false});
@@ -662,7 +667,7 @@ mod tests {
         let binary = dir.path().join("agent-test");
         fs::write(&binary, b"fixture").unwrap();
         let bundle = dir.path().join("bundle");
-        family_delivery::package(
+        agent_mcp_delivery::package(
             &binary,
             &bundle,
             Manifest {
@@ -679,11 +684,12 @@ mod tests {
                 run_id: None,
                 run_attempt: None,
             },
+            0,
         )
         .unwrap();
-        verify(&bundle).unwrap();
+        verify(&bundle, 0).unwrap();
         fs::write(bundle.join(notices::LICENSE), "MIT").unwrap();
-        assert!(verify(&bundle).is_err());
+        assert!(verify(&bundle, 0).is_err());
     }
     #[test]
     fn unreleased_heading_forms() {

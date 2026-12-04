@@ -203,6 +203,42 @@ The single-binary bundle contains the collector and launcher bytes. Exporting or
 installing those files remains an explicit operator action, separate from binary
 installation and service registration.
 
+Delivery is the shared library `agent-mcp-delivery` (github.com/DKotsyuba/agent-mcp-libs,
+pinned by commit). `self-install` and `releases use` accept only a bundle for this product and
+the running binary's target (macOS arm64 or Linux x86_64), set executables to exactly 0755 and
+never recreate a missing lock on their own. Delivery checks are consumer-owned:
+`cargo xtask test delivery` runs `tests/delivery.rs`, including an upgrade and rollback over an
+installation laid out by the retired private delivery code.
+
+### Existing installation: preflight and recovery
+
+An installation made by an earlier agent-quota keeps upgrading and rolling back unchanged.
+The shared library is stricter about drift in `<home>/standalone/` and refuses instead of
+repairing. Run delivery as the installation owner and stop other installers first.
+
+- **`installation directory must be private (0700)`**: the home, `standalone` and
+  `standalone/releases` must be owned by the installer with exact mode 0700. Earlier code
+  reset the mode itself; now run `chmod 700` on the named directory and retry.
+- **`existing installation lock missing`**: `standalone/install.lock` was removed while
+  releases remain. Confirm no installer still holds the old lock inode, then either create a
+  regular `0600` file at that path or treat it as a deliberate recovery. A legacy `0644` or
+  `0600` lock is accepted and keeps its inode. The lock is not a file to delete while
+  the installation is in use.
+- **`existing installation is missing current`**: the `current` symlink is gone but releases
+  exist. Rollback and upgrade are blocked because on-disk state may already be newer.
+  Restore `current` as a relative link to the trusted last active release
+  (`ln -sfn releases/VERSION standalone/current`) from deployment and state records, then retry.
+- **`retained executable lacks owner read or execute permission`**: after verifying the
+  retained binary against a trusted manifest, restore `chmod 755` on it.
+- **`current path does not match its release manifest`**, **`incompatible previous installation`**
+  or **`bundle does not match this product and installation target`**: the layout or bundle
+  belongs to another identity or target. Use a separate home for a genuine change; restore the
+  trusted release data if an inventory was altered.
+- An interrupted install may leave uniquely named temporary directories under `standalone/`
+  or the bin directory. Inspect them once installers are stopped, then remove them. No
+  launcher in the bin directory is ever replaced unless it carries the
+  `# agent-quota managed launcher v1` marker.
+
 CI restores Cargo dependency builds and a versioned cargo-deny tool cache. Successful
 main check jobs warm the check cache; an independent package job (main pushes and manual
 runs only) builds, verifies and archives a 7-day Linux candidate artifact without
