@@ -25,6 +25,7 @@ timeout_seconds = 30
 # [[sources]]
 # account = "account-opencode-go"
 # provider = "opencode-go"
+# title = "OpenCode Go"       # optional display name shown by dashboards
 # auth_family = "anthropic"   # as in the Agent Run provider
 # credential = "file:/ABSOLUTE/PATH/TO/opencode-go.key"
 # models = [{ id = "replace-with-configured-model" }]

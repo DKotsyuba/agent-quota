@@ -925,6 +925,7 @@ mod tests {
         let mut history = AccountQuotaHistory {
             reset_credits: Default::default(),
             credit_balance: None,
+            identity: None,
             pace_anchors: BTreeMap::new(),
             revision: 1,
             windows: vec![StoredWindow {
@@ -1004,6 +1005,7 @@ mod tests {
         let mut history = AccountQuotaHistory {
             reset_credits: Default::default(),
             credit_balance: None,
+            identity: None,
             pace_anchors: BTreeMap::new(),
             revision: 1,
             windows: vec![
@@ -1107,6 +1109,7 @@ mod tests {
         let history = AccountQuotaHistory {
             reset_credits: Default::default(),
             credit_balance: None,
+            identity: None,
             pace_anchors: BTreeMap::new(),
             revision: 1,
             windows: vec![window(2, 40.0, 10000.0), window(1, 100.0, 6400.0)],
@@ -1211,6 +1214,7 @@ mod tests {
         let history = AccountQuotaHistory {
             reset_credits: Default::default(),
             credit_balance: None,
+            identity: None,
             pace_anchors: BTreeMap::new(),
             revision: 1,
             windows: vec![StoredWindow {
@@ -1267,6 +1271,7 @@ mod tests {
         let history = AccountQuotaHistory {
             reset_credits: Default::default(),
             credit_balance: None,
+            identity: None,
             pace_anchors: BTreeMap::new(),
             revision: 1,
             windows: vec![
@@ -1465,6 +1470,7 @@ binary = "/bin/true"
         let history = AccountQuotaHistory {
             reset_credits: Default::default(),
             credit_balance: None,
+            identity: None,
             pace_anchors: BTreeMap::new(),
             revision: 0,
             windows: Vec::new(),
@@ -1550,6 +1556,7 @@ instance = "fixture-instance"
             account: account.clone(),
             models: Vec::new(),
             credit_balance: None,
+            identity: None,
             reset_credits: ResetCreditSnapshot {
                 observed_at: Some(at),
                 inventory: ResetCredits {
@@ -2874,6 +2881,88 @@ instance = "fixture-instance"
         assert_eq!(list["plan_revision"], 0);
     }
 
+    /// The observed identity and the owner-set title are published on both snapshots,
+    /// a title alone still names an account, and agent reads never carry either.
+    #[test]
+    fn identity_and_title_are_published_on_both_snapshots_only() {
+        let (root, engine) = priority_engine("[1000]");
+        let path = root.path().join("config.toml");
+        let text = std::fs::read_to_string(&path).unwrap().replace(
+            "[[sources]]\naccount = \"oc-acct\"",
+            "[[sources]]\naccount = \"oc-acct\"\ntitle = \"Fake Go Plan\"",
+        );
+        std::fs::write(&path, text).unwrap();
+        engine.reload().unwrap();
+        let find = |read: &Value, name: &str| {
+            read["accounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|account| account["account"] == name)
+                .cloned()
+                .unwrap()
+        };
+        // Only the title is known for the OpenCode account; nothing for Claude yet.
+        for read in [
+            engine.snapshot_at(&[], None, PACE_NOW).unwrap(),
+            engine.pace_snapshot_at(&[], None, PACE_NOW).unwrap(),
+        ] {
+            assert_eq!(
+                find(&read, "oc-acct")["identity"],
+                json!({"title":"Fake Go Plan"})
+            );
+            assert!(find(&read, "claude-acct").get("identity").is_none());
+        }
+        let observed = json!({"email":"fake@example.test","organization":"Fake Org",
+            "plan":"Team · Max 5x","source":"claude-config"});
+        pace_record(
+            &engine,
+            "claude-acct",
+            &claude_windows(13.0),
+            json!({"identity":observed}),
+            PACE_NOW,
+        );
+        for read in [
+            engine.snapshot_at(&[], None, PACE_NOW).unwrap(),
+            engine.pace_snapshot_at(&[], None, PACE_NOW).unwrap(),
+        ] {
+            assert_eq!(find(&read, "claude-acct")["identity"], observed);
+        }
+        // An absent field keeps the last observation; an explicit null clears it.
+        pace_record(
+            &engine,
+            "claude-acct",
+            &claude_windows(13.0),
+            json!({}),
+            PACE_NOW + 10.0,
+        );
+        let read = engine.snapshot_at(&[], None, PACE_NOW + 10.0).unwrap();
+        assert_eq!(find(&read, "claude-acct")["identity"], observed);
+        pace_record(
+            &engine,
+            "claude-acct",
+            &claude_windows(13.0),
+            json!({"identity":null}),
+            PACE_NOW + 20.0,
+        );
+        let read = engine.snapshot_at(&[], None, PACE_NOW + 20.0).unwrap();
+        assert!(find(&read, "claude-acct").get("identity").is_none());
+        pace_record(
+            &engine,
+            "claude-acct",
+            &claude_windows(13.0),
+            json!({"identity":observed}),
+            PACE_NOW + 30.0,
+        );
+        for read in [
+            engine.capacity_at(None, PACE_NOW + 30.0).unwrap(),
+            engine.pace_capacity_at(None, PACE_NOW + 30.0).unwrap(),
+        ] {
+            let text = read.to_string();
+            assert!(!text.contains("fake@example.test") && !text.contains("Fake Go Plan"));
+        }
+    }
+
     /// Compare-and-set, idempotent replay, clear, the paginated audit and the
     /// exposure on both snapshots.
     #[test]
@@ -3460,9 +3549,38 @@ struct AccountView {
     /// `revision`): read as null when omitted.
     #[serde(skip_serializing_if = "Option::is_none")]
     plan: Option<Value>,
+    /// Non-secret subscription identity (`title`, `email`, `organization`, `plan`,
+    /// `source`; each optional): omitted when nothing is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    identity: Option<Value>,
     /// Pace windows and binding decisions, published only by the pace reads.
     #[serde(skip)]
     pace: PaceAccountView,
+}
+
+/// Merges the owner-set title with the collector-observed identity into the published
+/// object. Absent facts are omitted, and `None` means nothing is known.
+fn published_identity(
+    title: Option<&str>,
+    observed: Option<&crate::quota::AccountIdentity>,
+) -> Option<Value> {
+    let mut object = serde_json::Map::new();
+    let facts = [
+        ("title", title),
+        ("email", observed.and_then(|value| value.email.as_deref())),
+        (
+            "organization",
+            observed.and_then(|value| value.organization.as_deref()),
+        ),
+        ("plan", observed.and_then(|value| value.plan.as_deref())),
+        ("source", observed.and_then(|value| value.source.as_deref())),
+    ];
+    for (key, value) in facts {
+        if let Some(value) = value {
+            object.insert(key.to_owned(), Value::String(value.to_owned()));
+        }
+    }
+    (!object.is_empty()).then_some(Value::Object(object))
 }
 
 /// Whether a boolean is false, to omit default flags from the wire.
@@ -4082,6 +4200,7 @@ fn account_view_with_plan(
         .collect();
     let advice = advice::build_advice(&forecasts);
     let advice_key = advice::advice_key(&advice);
+    let identity = published_identity(config.account_title(account), history.identity.as_ref());
     Ok(AccountView {
         reset_credits: history.reset_credits,
         credit_balance: history.credit_balance,
@@ -4093,10 +4212,12 @@ fn account_view_with_plan(
         advice_key,
         observe_only,
         plan: plan.map(plan::Plan::exposed),
+        identity: identity.clone(),
         pace: PaceAccountView {
             account: account.as_str().to_owned(),
             observe_only,
             plan: plan.map(plan::Plan::exposed),
+            identity,
             windows: pace_windows,
             bindings: pace_bindings,
         },

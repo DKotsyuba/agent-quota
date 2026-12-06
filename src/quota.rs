@@ -201,6 +201,69 @@ pub struct NormalizedQuotaSnapshot {
     /// A paid credit balance observation, when the collector reports the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credit_balance: Option<CreditBalanceObservation>,
+    /// A non-secret account identity observation, when the collector reports the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<IdentityObservation>,
+}
+
+/// Non-secret facts that name the concrete subscription behind an account.
+///
+/// Every field is optional and absent when unknown. Tokens, keys and provider
+/// account or organization UUIDs never belong here.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountIdentity {
+    /// Login e-mail of the subscription owner, up to 254 bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    /// Organization or workspace display name, up to 128 bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization: Option<String>,
+    /// Human plan name such as "Team · Max 5x", up to 128 bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    /// Where the facts came from, such as `claude-config`, up to 128 bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+/// The timestamp and nullable result of an identity observation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IdentityObservation {
+    /// Observation time in Unix seconds.
+    pub observed_at: f64,
+    /// The observed identity, or `None` when the collector reports none.
+    pub value: Option<AccountIdentity>,
+}
+
+impl AccountIdentity {
+    /// Whether no field is known.
+    pub fn is_empty(&self) -> bool {
+        self.email.is_none()
+            && self.organization.is_none()
+            && self.plan.is_none()
+            && self.source.is_none()
+    }
+
+    /// Bounds every text to printable UTF-8 without surrounding whitespace.
+    pub fn validate(&self) -> Result<()> {
+        let check = |value: &Option<String>, max: usize| {
+            value.as_deref().is_none_or(|text| {
+                !text.is_empty()
+                    && text.len() <= max
+                    && text.trim() == text
+                    && !text.chars().any(char::is_control)
+            })
+        };
+        if !check(&self.email, 254)
+            || !check(&self.organization, 128)
+            || !check(&self.plan, 128)
+            || !check(&self.source, 128)
+        {
+            return Err(invalid("invalid account identity"));
+        }
+        Ok(())
+    }
 }
 
 /// Account-level Codex credits usable after plan quota is exhausted.
@@ -342,6 +405,16 @@ impl NormalizedQuotaSnapshot {
         {
             return Err(invalid("invalid paid credit balance observation"));
         }
+        if let Some(observation) = &self.identity
+            && (!observation.observed_at.is_finite()
+                || observation.observed_at < 0.0
+                || observation
+                    .value
+                    .as_ref()
+                    .is_some_and(|identity| identity.validate().is_err()))
+        {
+            return Err(invalid("invalid account identity observation"));
+        }
         if self.models.len() > 256 {
             return Err(invalid("too many quota models"));
         }
@@ -434,7 +507,7 @@ fn finite(value: Option<&Value>, code: &'static str) -> Result<Option<f64>> {
 /// optional `remaining_percent` (absent or null means unknown), optional
 /// `reset_at`, required `observed_at`, and optional `valid_until` defaulting
 /// to `observed_at + DEFAULT_WINDOW_TTL_SECONDS`. The envelope must declare
-/// `version` exactly `1` and may include `reset_credits` and `credit_balance`; entry keys are
+/// `version` exactly `1` and may include `reset_credits`, `credit_balance` and `identity`; entry keys are
 /// closed the same way. `observed_at` may not lie in the future of `host_now`.
 /// Foreign or unconfigured models, repeated model names, duplicate or
 /// conflicting pool windows, nonfinite or out-of-range numbers, inverted
@@ -464,7 +537,7 @@ pub fn normalize_collector_output(
         || envelope.keys().any(|key| {
             !matches!(
                 key.as_str(),
-                "version" | "windows" | "reset_credits" | "credit_balance"
+                "version" | "windows" | "reset_credits" | "credit_balance" | "identity"
             )
         })
     {
@@ -632,9 +705,24 @@ pub fn normalize_collector_output(
             inventory,
         }
     });
+    // An empty object or explicit null clears; a malformed object rejects the observation.
+    let identity = match envelope.get("identity") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(value) => Some(
+            serde_json::from_value::<AccountIdentity>(value.clone())
+                .map(|identity| Some(identity).filter(|identity| !identity.is_empty()))
+                .map_err(|_| invalid("invalid account identity"))?,
+        ),
+    }
+    .map(|value| IdentityObservation {
+        observed_at: observed_at.unwrap_or(host_now),
+        value,
+    });
     let snapshot = NormalizedQuotaSnapshot {
         account: account.clone(),
         models,
+        identity,
         reset_credits,
         credit_balance: envelope
             .get("credit_balance")
@@ -662,6 +750,48 @@ pub fn normalize_collector_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An identity observation is optional, clears on null or empty, and rejects anything
+    /// malformed, oversized, unknown or non-printable before it is stored.
+    #[test]
+    fn identity_contract() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let account: AccountId = "fixture".parse()?;
+        let parse = |raw: &Value| normalize_collector_output(&account, &scope(), raw, 100.0, 8, 8);
+        let legacy = serde_json::json!({"version":1,"windows":[]});
+        assert_eq!(parse(&legacy)?.identity, None);
+        let mut known = legacy.clone();
+        known["identity"] = serde_json::json!({"email":"fake@example.test","plan":"Team · Max 5x"});
+        let observation = parse(&known)?.identity.ok_or("identity observation")?;
+        assert_eq!(observation.observed_at, 100.0);
+        assert_eq!(
+            observation.value,
+            Some(AccountIdentity {
+                email: Some("fake@example.test".into()),
+                plan: Some("Team · Max 5x".into()),
+                ..AccountIdentity::default()
+            })
+        );
+        for clear in [serde_json::json!(null), serde_json::json!({})] {
+            let mut cleared = legacy.clone();
+            cleared["identity"] = clear;
+            assert_eq!(parse(&cleared)?.identity.ok_or("clear")?.value, None);
+        }
+        for bad in [
+            serde_json::json!("fake@example.test"),
+            serde_json::json!({"email":"fake@example.test","token":"fixture"}),
+            serde_json::json!({"email":1}),
+            serde_json::json!({"email":" padded@example.test"}),
+            serde_json::json!({"organization":"line\nbreak"}),
+            serde_json::json!({"plan":""}),
+            serde_json::json!({"plan":"x".repeat(129)}),
+            serde_json::json!({"email":format!("{}@example.test", "x".repeat(250))}),
+        ] {
+            let mut invalid = legacy.clone();
+            invalid["identity"] = bad;
+            assert!(parse(&invalid).is_err());
+        }
+        Ok(())
+    }
 
     /// Keeps a legacy omission distinct from known zero and rejects malformed inventory.
     #[test]

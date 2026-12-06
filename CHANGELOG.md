@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Added
+
+- Account identity: every account of `snapshot` and `pace_snapshot` can carry an
+  optional, non-secret `identity` object (`title`, `email`, `organization`, `plan`,
+  `source`; each optional, omitted when unknown) so a dashboard can name the concrete
+  subscription instead of a generic label. Version-1 collector output accepts an
+  optional `identity` (null or empty clears; absent keeps the last observation), stored
+  per account in an additive table. The Claude collector reads the e-mail, organization,
+  subscription type and rate-limit tier from the login directory (Quota passes the
+  nonsecret path as `auth.directory`); Codex takes the plan from the rate-limit response
+  and the e-mail, plan and default organization from the `auth.json` ID token claims; GLM
+  reports its `level`. OpenCode Go reports none. A new optional `title` on a source is
+  published as `identity.title`. Tokens, keys and provider ids never enter it, and agent
+  reads, the hook and the MCP tools do not carry it. See
+  [Account identity](docs/api.md#account-identity).
+
 ### Changed
 
 - MCP text presentation now comes from the shared library `agent-mcp-presentation`

@@ -164,6 +164,10 @@ pub struct SourceConfig {
     /// takes no part in capacity, pace capacity, the hook or priority targets.
     #[serde(default)]
     pub observe_only: bool,
+    /// Optional owner-set display name of the subscription behind this source, published
+    /// as `identity.title`; at most 128 bytes, printable and nonblank. Cosmetic only.
+    #[serde(default)]
+    pub title: Option<String>,
     /// Quota acquisition mode; omitted means executable collection.
     #[serde(default)]
     pub limits_source: LimitsSource,
@@ -289,6 +293,14 @@ impl QuotaConfig {
         let config: Self = toml::from_str(text).map_err(|_| "config_invalid".to_owned())?;
         config.validate()?;
         Ok(config)
+    }
+
+    /// The first owner-set `title` among the sources of a configured account.
+    pub fn account_title(&self, account: &AccountId) -> Option<&str> {
+        self.sources
+            .iter()
+            .filter(|source| &source.account == account)
+            .find_map(|source| source.title.as_deref())
     }
 
     /// Whether every source of a configured account is `observe_only`, so agents
@@ -443,6 +455,14 @@ impl SourceConfig {
         }
         if !positive_finite(self.priority_multiplier) {
             return Err("source_ranking_invalid".into());
+        }
+        if self.title.as_deref().is_some_and(|title| {
+            title.is_empty()
+                || title.len() > 128
+                || title.trim() != title
+                || title.chars().any(char::is_control)
+        }) {
+            return Err("source_title_invalid".into());
         }
         if self.limits_source == LimitsSource::None && self.execution == ExecutionMode::External {
             return Err("none_external_forbidden".into());
@@ -681,6 +701,32 @@ source = "provider-quota"
         );
     }
 
+    /// An owner title is optional, bounded, printable, and the first one of an account wins.
+    #[test]
+    fn title_is_optional_bounded_and_resolved_per_account() {
+        let default = QuotaConfig::parse(fixture()).unwrap();
+        assert_eq!(default.account_title(&default.sources[0].account), None);
+        let titled = |title: &str| {
+            QuotaConfig::parse(
+                &fixture().replace("[[sources]]", &format!("[[sources]]\ntitle = {title}")),
+            )
+        };
+        let config = titled("\"GLM Coding Pro\"").unwrap();
+        assert_eq!(
+            config.account_title(&config.sources[0].account),
+            Some("GLM Coding Pro")
+        );
+        for bad in [
+            "\"\"".to_owned(),
+            "\" padded\"".to_owned(),
+            "\"line\\nbreak\"".to_owned(),
+            format!("\"{}\"", "x".repeat(129)),
+            "1".to_owned(),
+        ] {
+            assert!(titled(&bad).is_err(), "{bad}");
+        }
+    }
+
     /// `observe_only` defaults to off, parses, and leaves the collection plan intact.
     #[test]
     fn observe_only_defaults_off_and_keeps_the_source_collected() {
@@ -905,11 +951,11 @@ source = "provider-quota"
         source.auth_family = "anthropic".into();
         source.harness.id = HarnessId::ClaudeCode;
         source.credential = "native:claude-code".parse().unwrap();
-        source.native_directory = Some(selected);
+        source.native_directory = Some(selected.clone());
         let native = source.context(1234.0).unwrap();
         assert_eq!(
             native["auth"],
-            json!({"kind":"token", "token":"SYNTHETIC_CLAUDE_CANARY"})
+            json!({"kind":"token", "token":"SYNTHETIC_CLAUDE_CANARY", "directory":selected})
         );
         assert_eq!(native["account"]["auth_family"], "anthropic");
         assert_eq!(native["harness"]["id"], "claude-code");

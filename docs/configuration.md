@@ -129,6 +129,33 @@ them with the paths of the `agent-claude` account, and prepare one
 described in [owner collection](linux-owner-collection.md). The service does not
 read that user's credential store.
 
+## Account identity
+
+`title = "GLM Coding Pro"` on a `[[sources]]` entry (optional; at most 128 UTF-8
+bytes, printable, no leading or trailing space) is a display name the owner sets
+for the subscription behind that source. Quota publishes it as `identity.title`
+beside the e-mail, organization and plan its collectors observe (see
+[the API](api.md#account-identity)), so an account without an e-mail, such as a
+GLM or OpenCode Go key, still gets a clear name. If several sources share an
+account, the first title in declaration order is used. It is cosmetic: changing it
+does not affect collection, ranking or priority.
+
+```toml
+[[sources]]
+account = "acct-glm"
+title = "GLM Coding Pro"
+```
+
+The shipped Claude collector now also reads the login directory it already holds
+a token from (the `directory` Quota adds to the Claude collector's private
+context): only `oauthAccount.emailAddress` and `organizationName` of
+`.claude.json`, and `subscriptionType` and `rateLimitTier` of `.credentials.json`.
+The Codex collector decodes only the e-mail, plan and default organization claims
+of the `id_token` in its `auth.json`. Both run as the credential owner and make no
+extra network call. A file that is missing, unreadable or malformed just leaves
+the identity unknown. A custom collector that wants an identity can emit it as
+documented in the API.
+
 ## Owner priority
 
 Runtime provider rules (a factor in 0.5–3.0 or "do not use") are stored in the

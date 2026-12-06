@@ -179,6 +179,47 @@ requires a narrower account or model scope. The CLI `capacity` prints the capaci
 JSON; MCP `get_capacity` renders at most 60 model rows on the same terms.
 `limits --pace` and `capacity --pace` print the [pace reads](#pace-reads).
 
+## Account identity
+
+Every account of `snapshot` and `pace_snapshot` (schema 2 and the pace schema,
+unchanged) can carry an optional `identity` object that names the concrete
+subscription behind it. All fields are optional strings, present only when
+known, and the whole object is omitted when nothing is known:
+
+```json
+"identity":{"title":"Claude Max","email":"owner@example.com","organization":"Example Org",
+            "plan":"Team · Max 5x","source":"claude-config"}
+```
+
+| Field | Meaning |
+|---|---|
+| `title` | Owner-set display name from the source's `title` in the [configuration](configuration.md#account-identity). The first title among the account's sources wins. |
+| `email` | Login e-mail of the subscription owner, at most 254 bytes. |
+| `organization` | Organization or workspace display name, at most 128 bytes. |
+| `plan` | Human plan name, for example `Team · Max 5x`, `Max 20x`, `ChatGPT Pro` or `GLM Coding Pro`, at most 128 bytes. |
+| `source` | Where the collector found `email`, `organization` and `plan`: `claude-config`, `codex-id-token`, `codex-app-server` or `glm-zai-quota`. Not set for `title`. |
+
+Identity is never a secret and never a UUID: tokens, keys, provider account or
+organization ids and every other login field stay out of the contract. Texts are
+trimmed, printable UTF-8. It is informational: no ranking reads it, and
+`capacity`, `pace_capacity`, the hook and the MCP tools never carry it. A consumer
+should show `title`, else `plan` and `email`, and treat every field as optional.
+
+Version-1 collector output accepts the same object under `identity`, with
+`title` not allowed. Omitting the field supplies no observation and the service
+keeps the last one; an explicit `null` or empty object clears it when the new
+observation is at least as recent. An unknown key, a non-string value, padding,
+control characters or an over-long text rejects the whole observation. The service
+stores one latest observation per account and does not advance the capacity
+revision for it. Which provider yields which fields:
+
+| Provider | Fields | Origin |
+|---|---|---|
+| Claude | `email`, `organization`, `plan` | `oauthAccount.emailAddress` and `organizationName` of `.claude.json`, plus `subscriptionType` and `rateLimitTier` of `.credentials.json`, all in the login directory (or beside a default `~/.claude`). |
+| Codex | `plan`, `email`, `organization` | `planType` of the rate-limit response, else the `chatgpt_plan_type` claim; `email` and the default organization's title from the local `auth.json` ID token claims (decoded, never emitted). |
+| GLM | `plan` | `level` of the quota response, when present. |
+| OpenCode Go | none | The usage response names no plan; use `title`. |
+
 ## Capacity order
 
 `capacity` is an account-free read added within protocol version 1; a service

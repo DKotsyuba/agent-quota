@@ -39,6 +39,24 @@ def codex_credit_balance:
       end
   ) catch null;
 
+# "ChatGPT Pro" from a plan slug such as "pro"; unknown valid slugs keep their own name.
+def codex_plan:
+  if type == "string" and test("^[A-Za-z][A-Za-z0-9_-]{0,31}$")
+  then ascii_downcase
+    | ({prolite:"Pro Lite", self_serve_business_usage_based:"Business",
+        enterprise_cbp_usage_based:"Enterprise"}[.] // (identity_capitalized | gsub("_"; " ")))
+    | "ChatGPT " + .
+  else null end;
+
+# Plan from the rate-limit response when it names one, else from the login claims; e-mail and
+# organization come only from the shell's claim subset (never the token).
+def codex_identity($response):
+  ($ctx.identity_claims // {}) as $claims
+  | if ($claims | type) != "object" then null
+    else identity_build($claims.email; $claims.organization;
+           ($response.rateLimits.planType // $response.rateLimitsByLimitId.codex.planType // $claims.plan_type) | codex_plan;
+           (if $claims.email != null then "codex-id-token" else "codex-app-server" end)) end;
+
 # Dedicated model buckets constrain only exact token-matching native model names.
 (.result // .) as $response
 | (if ($response.rateLimitsByLimitId | type) == "object" then $response.rateLimitsByLimitId
@@ -64,3 +82,4 @@ def codex_credit_balance:
        remaining_percent:(100-$used), reset_at:.resetsAt, observed_at:$ctx.now}
   ] | envelope | .reset_credits = ($response | codex_credits)
   | .credit_balance = ($response | codex_credit_balance)
+  | with_identity(codex_identity($response))

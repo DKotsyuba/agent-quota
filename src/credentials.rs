@@ -295,6 +295,8 @@ impl CredentialRef {
         native_directory: Option<&Path>,
         at: f64,
     ) -> Result<Value, &'static str> {
+        // The Claude login directory is a nonsecret path; collectors read identity facts there.
+        let mut directory = None;
         let token = match &self.0 {
             Location::Native(HarnessId::Codex) => {
                 let (directory, _) = native_config(HarnessId::Codex, native_directory)?;
@@ -317,6 +319,7 @@ impl CredentialRef {
                 if state.expired(at) {
                     return Err(CREDENTIAL_EXPIRED);
                 }
+                directory = Some(login.directory);
                 token
             }
             Location::Environment(name) => {
@@ -330,7 +333,10 @@ impl CredentialRef {
                 return Err(CREDENTIAL_UNAVAILABLE);
             }
         };
-        Ok(json!({"kind":"token", "token":token}))
+        Ok(match directory {
+            Some(directory) => json!({"kind":"token", "token":token, "directory":directory}),
+            None => json!({"kind":"token", "token":token}),
+        })
     }
 }
 

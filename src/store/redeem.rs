@@ -467,6 +467,7 @@ mod tests {
             account: account.clone(),
             models: Vec::new(),
             credit_balance: None,
+            identity: None,
             reset_credits: ResetCreditSnapshot {
                 observed_at: Some(at),
                 inventory: ResetCredits {

@@ -7,8 +7,8 @@
 use crate::forecast::{Key, Sample};
 use crate::pace::{self, Anchor, PaceState};
 use crate::quota::{
-    AccountId, CreditBalance, NormalizedQuotaSnapshot, PhysicalQuotaKey, QuotaError,
-    QuotaModelObservation, QuotaWindow, ResetCreditSnapshot, ResetCredits,
+    AccountId, AccountIdentity, CreditBalance, NormalizedQuotaSnapshot, PhysicalQuotaKey,
+    QuotaError, QuotaModelObservation, QuotaWindow, ResetCreditSnapshot, ResetCredits,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
@@ -155,6 +155,8 @@ pub struct AccountQuotaHistory {
     pub reset_credits: ResetCreditSnapshot,
     /// Last available paid credit balance metadata.
     pub credit_balance: Option<CreditBalance>,
+    /// Last observed non-secret account identity, when a collector reported one.
+    pub identity: Option<AccountIdentity>,
     /// Pace hysteresis anchors keyed by exact `(lane, source, window)`.
     pub pace_anchors: BTreeMap<(String, String, String), Anchor>,
 }
@@ -323,6 +325,9 @@ impl QuotaStore {
              CREATE TABLE IF NOT EXISTS quota_credit_balance (\
              account_id TEXT PRIMARY KEY NOT NULL REFERENCES provider_accounts(account_id),\
              observed_at REAL NOT NULL, balance_json TEXT NOT NULL);\
+             CREATE TABLE IF NOT EXISTS quota_account_identity (\
+             account_id TEXT PRIMARY KEY NOT NULL REFERENCES provider_accounts(account_id),\
+             observed_at REAL NOT NULL, identity_json TEXT NOT NULL);\
              CREATE TABLE IF NOT EXISTS quota_pace_anchor (\
              account_id TEXT NOT NULL REFERENCES provider_accounts(account_id), quota_key TEXT NOT NULL,\
              source TEXT NOT NULL, window_id TEXT NOT NULL, observed_at REAL NOT NULL, reset_at REAL,\
@@ -471,6 +476,19 @@ impl QuotaStore {
             .transpose()
             .map_err(|_| invalid("invalid stored paid credit balance"))?
             .flatten();
+        let stored_identity: Option<String> = tx
+            .query_row(
+                "SELECT identity_json FROM quota_account_identity WHERE account_id=?",
+                [account.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let identity = stored_identity
+            .map(|json| serde_json::from_str::<Option<AccountIdentity>>(&json))
+            .transpose()
+            .map_err(|_| invalid("invalid stored account identity"))?
+            .flatten()
+            .filter(|identity| identity.validate().is_ok());
         let pace_anchors = {
             let mut stmt = tx.prepare(
                 "SELECT quota_key,source,window_id,observed_at,reset_at,state FROM quota_pace_anchor \
@@ -514,6 +532,7 @@ impl QuotaStore {
             latches,
             reset_credits,
             credit_balance,
+            identity,
             pace_anchors,
         })
     }
@@ -933,6 +952,17 @@ fn record_quota_snapshot_on(
              ON CONFLICT(account_id) DO UPDATE SET observed_at=excluded.observed_at,balance_json=excluded.balance_json \
              WHERE excluded.observed_at >= quota_credit_balance.observed_at",
             params![account.as_str(), credit.observed_at, balance],
+        )?;
+    }
+    // Identity is cosmetic: it never advances the capacity revision on its own.
+    if let Some(observation) = &snapshot.identity {
+        let identity = serde_json::to_string(&observation.value)
+            .map_err(|_| invalid("invalid account identity"))?;
+        tx.execute(
+            "INSERT INTO quota_account_identity(account_id,observed_at,identity_json) VALUES(?,?,?) \
+             ON CONFLICT(account_id) DO UPDATE SET observed_at=excluded.observed_at,identity_json=excluded.identity_json \
+             WHERE excluded.observed_at >= quota_account_identity.observed_at",
+            params![account.as_str(), observation.observed_at, identity],
         )?;
     }
     if let Some(observed_at) = snapshot.reset_credits.observed_at {
