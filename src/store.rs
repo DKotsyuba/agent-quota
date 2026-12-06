@@ -1,8 +1,8 @@
 //! Durable account-scoped quota observations and exhaustion latches.
 //!
 //! Each mutating observation advances one global revision in the same SQLite
-//! transaction. History is bounded globally, while the newest sample needed
-//! to interpret every durable latch survives retention.
+//! transaction. A global recent buffer supplements sparse history per active
+//! window. The newest sample needed by each durable latch survives retention.
 
 use crate::forecast::{Key, Sample};
 use crate::pace::{self, Anchor, PaceState};
@@ -371,7 +371,8 @@ impl QuotaStore {
     }
 
     /// Atomically records a validated observation and returns its global revision.
-    /// `retention` is a global row budget; samples required by latches are kept.
+    /// `retention` budgets the global recent buffer in addition to sparse
+    /// current-cycle evidence and samples required by latches.
     /// `at` is the host time in Unix seconds used to evaluate resets and freshness.
     ///
     /// # Errors
@@ -848,6 +849,54 @@ fn next_pace_anchor(
     Ok(pace::ingest_anchor(&key, &old, anchor, &new))
 }
 
+/// Keeps the global recent buffer, bounded current-cycle evidence per physical
+/// window, and the newest row for each latch and active window's membership.
+fn prune_samples(tx: &Connection, retention: usize, at: f64) -> Result<()> {
+    // Keep the first usable observation in each bucket so repeated writes do
+    // not advance the baseline. The 374-day bound covers the maximum supported
+    // 366-day provider window plus its 2% reset tolerance.
+    tx.execute(
+        "WITH
+         hot AS (SELECT id FROM capacity_samples ORDER BY observed_at DESC,id DESC LIMIT ?1),
+         latest AS (
+           SELECT id, quota_key, source, window, reset_at, observed_at FROM (
+             SELECT id, quota_key, source, window, reset_at, observed_at,
+                    row_number() OVER (
+                      PARTITION BY quota_key,source,window ORDER BY observed_at DESC,id DESC
+                    ) AS rank
+             FROM capacity_samples
+           ) WHERE rank=1 AND reset_at>?2
+         ),
+         cycle AS (
+           SELECT s.id, row_number() OVER (
+             PARTITION BY l.id,
+               CASE WHEN s.observed_at >= l.reset_at-31*86400
+                    THEN CAST(s.observed_at/3600 AS INTEGER) END,
+               CASE WHEN s.observed_at < l.reset_at-31*86400
+                    THEN CAST(s.observed_at/86400 AS INTEGER) END
+             ORDER BY s.observed_at, s.id DESC
+           ) AS rank
+           FROM latest l JOIN capacity_samples s USING(quota_key,source,window)
+           WHERE s.remaining_percent IS NOT NULL AND s.observed_at >= l.reset_at-374*86400
+             AND (s.reset_at=l.reset_at OR
+                 (abs(s.reset_at-l.reset_at)<=1 AND min(s.reset_at,l.reset_at)>l.observed_at))
+         ),
+         latched AS (
+           SELECT (SELECT s.id FROM capacity_samples s
+                   WHERE s.quota_key=q.quota_key AND s.source=q.source AND s.window=q.window_id
+                   ORDER BY s.observed_at DESC,s.id DESC LIMIT 1) AS id
+           FROM quota_exhaustion q
+         )
+         DELETE FROM capacity_samples WHERE id NOT IN (
+           SELECT id FROM hot UNION ALL SELECT id FROM latest
+           UNION ALL SELECT id FROM cycle WHERE rank=1
+           UNION ALL SELECT id FROM latched WHERE id IS NOT NULL
+         )",
+        params![retention as i64, at],
+    )?;
+    Ok(())
+}
+
 /// Body of [`QuotaStore::record_snapshot`] on one connection.
 fn record_quota_snapshot_on(
     conn: &mut rusqlite::Connection,
@@ -1079,19 +1128,7 @@ fn record_quota_snapshot_on(
         mutations += 1;
     }
     let revision = if mutations > 0 {
-        // Retention keeps, for every latched physical window, that exact
-        // (key, source, window)'s newest row in the ranker's (observed_at,
-        // id) order: it carries the membership the latch needs to keep
-        // restricting exactly the models it governs, independently of other
-        // sources' rows of the same window name and of insertion order.
-        tx.execute(
-            "DELETE FROM capacity_samples WHERE id NOT IN (SELECT id FROM capacity_samples ORDER BY observed_at DESC,id DESC LIMIT ?) \
-             AND id NOT IN (SELECT id FROM (SELECT (SELECT s.id FROM capacity_samples s \
-               WHERE s.quota_key=q.quota_key AND s.source=q.source AND s.window=q.window_id \
-               ORDER BY s.observed_at DESC,s.id DESC LIMIT 1) AS id \
-               FROM quota_exhaustion q) WHERE id IS NOT NULL)",
-            [retention as i64],
-        )?;
+        prune_samples(&tx, retention, at)?;
         // An anchor without any remaining sample of its window has nothing to anchor.
         tx.execute(
             "DELETE FROM quota_pace_anchor WHERE NOT EXISTS (SELECT 1 FROM capacity_samples s \
@@ -1445,6 +1482,79 @@ mod tests {
             b_history.revision
         );
         assert_eq!(store.read_account(&b)?, b_history);
+        Ok(())
+    }
+
+    /// Sparse samples survive a busy global buffer, database reopen and rollover.
+    #[test]
+    fn retention_preserves_each_weekly_cycle() -> std::result::Result<(), Box<dyn std::error::Error>>
+    {
+        const START: f64 = 1_000_000.0;
+        const HOUR: f64 = 3600.0;
+        let reset = START + 168.0 * HOUR;
+        let dir = private_dir()?;
+        let path = dir.path().join("quota.sqlite");
+        let mut store = QuotaStore::open(&path)?;
+        let accounts = (0..8)
+            .map(|index| format!("account-{index}").parse::<AccountId>())
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for account in &accounts {
+            store.register_account(account)?;
+        }
+        let record = |store: &mut QuotaStore, at, reset| -> Result<()> {
+            for account in &accounts {
+                for source in ["s1", "s2"] {
+                    let mut row = window(&["a"], Some(90.0), at, at + HOUR, Some(reset));
+                    row["window"] = json!("seven_day");
+                    let scope = CollectorScope {
+                        runtime: "runtime".into(),
+                        source: source.into(),
+                        models: BTreeSet::from(["a".into()]),
+                    };
+                    let snapshot = normalize_collector_output(
+                        account,
+                        &scope,
+                        &json!({"version":1,"windows":[row]}),
+                        at,
+                        256,
+                        256,
+                    )?;
+                    store.record_snapshot("runtime", &snapshot, 4, at)?;
+                }
+            }
+            Ok(())
+        };
+        for offset in [0.0, 60.0, 120.0, 86.0 * HOUR, 167.0 * HOUR] {
+            record(&mut store, START + offset, reset)?;
+        }
+        drop(store);
+        let mut store = QuotaStore::open(&path)?;
+        for account in &accounts {
+            let history = store.read_account(account)?;
+            for source in ["s1", "s2"] {
+                let timestamps: Vec<_> = history
+                    .windows
+                    .iter()
+                    .filter(|row| row.source == source)
+                    .filter_map(|row| row.observed_at)
+                    .collect();
+                assert_eq!(
+                    timestamps,
+                    [START + 167.0 * HOUR, START + 86.0 * HOUR, START]
+                );
+            }
+        }
+        record(&mut store, reset, reset + 168.0 * HOUR)?;
+        for account in &accounts {
+            let history = store.read_account(account)?;
+            assert_eq!(history.windows.len(), 2);
+            assert!(
+                history
+                    .windows
+                    .iter()
+                    .all(|row| row.observed_at == Some(reset))
+            );
+        }
         Ok(())
     }
 

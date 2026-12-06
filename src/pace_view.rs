@@ -10,6 +10,7 @@ use crate::{
     capacity::{self, HookBlock},
     config::QuotaConfig,
     display,
+    forecast::RateEvidence,
     pace::{self, Decision, Eligibility, OwnerReserve, PaceState, ProjectionStatus, WindowPace},
 };
 use serde::{Deserialize, Serialize};
@@ -47,6 +48,8 @@ pub(crate) struct PaceWindowView {
     pub latched: bool,
     /// Exact shared window that reduced this model window's spendable balance.
     pub capped_by: Option<WindowRef>,
+    #[serde(flatten)]
+    pub rates: RateEvidence,
     #[serde(flatten)]
     pub pace: WindowPace,
 }
@@ -143,6 +146,8 @@ pub(crate) struct SafeWindow {
     pub pace_ratio: Option<f64>,
     pub surplus_pp: Option<f64>,
     pub burn_percent_per_hour: Option<f64>,
+    #[serde(flatten)]
+    pub rates: RateEvidence,
     pub projected_left_pp: Option<f64>,
     pub projection_status: ProjectionStatus,
     pub decision_basis: Option<String>,
@@ -174,6 +179,7 @@ impl SafeWindow {
             pace_ratio: pace.pace_ratio,
             surplus_pp: pace.surplus_pp,
             burn_percent_per_hour: pace.burn_percent_per_hour,
+            rates: view.rates,
             projected_left_pp: pace.projected_left_pp,
             projection_status: pace.projection_status,
             decision_basis: pace.decision_basis.map(str::to_owned),
@@ -818,6 +824,7 @@ mod tests {
             last_remaining_percent: Some(remaining),
             latched: false,
             capped_by: None,
+            rates: RateEvidence::default(),
             pace,
         }
     }

@@ -5,7 +5,7 @@ use crate::{
     collector,
     config::{ExecutionMode, LimitsSource, QuotaConfig, SourceConfig},
     credentials, delegated,
-    forecast::{self, Forecast, Key, Sample, WindowExplanation},
+    forecast::{self, Forecast, Key, RateEvidence, Sample, WindowExplanation},
     pace,
     pace_view::{self, BindingView, PaceAccountView, PaceWindowView},
     plan, priority,
@@ -1849,6 +1849,64 @@ instance = "fixture-instance"
             .unwrap()
     }
 
+    /// A weekly burst is visible in the recent rate, while both read paths
+    /// project from the full observed cycle and still flag sustained burn.
+    #[test]
+    fn weekly_projection_uses_cycle_rate() {
+        const HOUR: f64 = 3600.0;
+        let reset = PACE_NOW + 82.0 * HOUR;
+        for (latest, before_burst, runs_out) in [(67.0, 90.0, false), (40.0, 80.0, true)] {
+            let (_root, engine) = pace_engine();
+            for (hours_ago, balance) in [(86.0, 100.0), (5.0, before_burst), (0.0, latest)] {
+                pace_record(
+                    &engine,
+                    "claude-acct",
+                    &[("secondary", "seven_day", &["opus"], balance, reset)],
+                    json!({}),
+                    PACE_NOW - hours_ago * HOUR,
+                );
+            }
+            let accounts = ["claude-acct".into()];
+            let legacy = engine.snapshot_at(&accounts, None, PACE_NOW).unwrap();
+            let legacy_window = &legacy["accounts"][0]["windows"][0];
+            assert_eq!(
+                legacy_window["evaluation"]["projected_percent"]
+                    .as_f64()
+                    .unwrap()
+                    < 0.0,
+                runs_out
+            );
+            let pace = engine.pace_snapshot_at(&accounts, None, PACE_NOW).unwrap();
+            let window = &pace["accounts"][0]["windows"][0];
+            assert_eq!(window["projection_status"], "reliable");
+            assert_eq!(window["reason_code"] == "projected_runout", runs_out);
+            assert_eq!(window["runout_at"].as_f64().unwrap() < reset, runs_out);
+            assert_eq!(
+                pace_binding_of(&pace, "opus")["pace_state"] == "conserve",
+                runs_out
+            );
+            for evidence in [&legacy_window["forecast"], window] {
+                assert_eq!(evidence["rate_basis"], "cycle");
+                assert_eq!(evidence["rate_recent"]["span_seconds"], 5.0 * HOUR);
+                assert_eq!(evidence["rate_cycle"]["span_seconds"], 86.0 * HOUR);
+                assert_eq!(
+                    evidence["burn_percent_per_hour"],
+                    evidence["rate_cycle"]["percent_per_hour"]
+                );
+                assert!(
+                    evidence["rate_recent"]["percent_per_hour"]
+                        .as_f64()
+                        .unwrap()
+                        > 4.0
+                );
+            }
+            assert_eq!(
+                pace["capacity"]["providers"][0]["models"][0]["binding_window"]["rate_basis"],
+                "cycle"
+            );
+        }
+    }
+
     /// An idle 5h window and tight weekly headroom produce an eligible Claude
     /// ranking with at most one point of spendable quota in either weekly window.
     #[test]
@@ -3508,6 +3566,8 @@ struct ModelView {
     limiting_window: Option<Value>,
     remaining_percent: Option<f64>,
     burn_percent_per_hour: Option<f64>,
+    #[serde(flatten)]
+    rates: RateEvidence,
     reset_at: Option<f64>,
     risk: String,
     evidence: &'static str,
@@ -3672,6 +3732,14 @@ fn pace_windows(
                         && pace.remaining_percent.is_some_and(|raw| raw > *balance)
                 })
                 .map(|(shared, _)| shared.reference()),
+            rates: RateEvidence {
+                rate_basis: window
+                    .forecast
+                    .rates
+                    .rate_basis
+                    .filter(|_| pace.burn_percent_per_hour.is_some()),
+                ..window.forecast.rates
+            },
             pace,
         }
     };
@@ -3713,6 +3781,7 @@ fn pace_windows(
                 last_remaining_percent: Some(0.0),
                 latched: true,
                 capped_by: None,
+                rates: RateEvidence::default(),
                 pace,
             },
         ));
@@ -4186,6 +4255,7 @@ fn account_view_with_plan(
             limiting_window,
             remaining_percent,
             burn_percent_per_hour,
+            rates: matching.map_or_else(RateEvidence::default, |window| window.forecast.rates),
             reset_at,
             risk,
             evidence,

@@ -179,6 +179,28 @@ requires a narrower account or model scope. The CLI `capacity` prints the capaci
 JSON; MCP `get_capacity` renders at most 60 model rows on the same terms.
 `limits --pace` and `capacity --pace` print the [pace reads](#pace-reads).
 
+### Rate evidence
+
+The window's `forecast` and the model row's limiting-window rate can include
+`rate_cycle`, `rate_recent` and `rate_basis`. Pace snapshot windows and the
+window details in both capacity projections expose the same optional fields.
+Each rate object carries `percent_per_hour` (percentage points per hour) and
+`span_seconds` (actual time between its two observations).
+
+The cycle rate divides the drop in remaining percentage by the elapsed time
+from the oldest retained observation in the same reset cycle to the latest
+one. It clamps increases in remaining percentage to zero burn. For recognized
+windows of at least 24 hours, the recent rate uses the oldest usable same-cycle
+observation within 24 hours of the latest one. Shorter and unrecognized windows
+use the same measurement for both rates. If there are insufficient observations
+for either measurement, its field is omitted.
+
+`rate_basis: "cycle"` identifies the rate carried by `burn_percent_per_hour`.
+Risk and pace projections use that rate to keep a short burst from
+dominating a long-cycle estimate. Projection decisions still require at least
+one hour of evidence. A new cycle or a deployment with already-pruned history
+starts with the evidence on hand and builds coverage as observations arrive.
+
 ## Account identity
 
 Every account of `snapshot` and `pace_snapshot` (schema 2 and the pace schema,

@@ -22,6 +22,11 @@
 
 ### Changed
 
+- Quota history keeps sparse evidence for each active reset cycle alongside
+  the global recent buffer. Risk and pace projections use the cycle-to-date
+  burn rate so a brief burst does not dominate a weekly forecast. Dashboard
+  reads expose the recent and cycle rates, their spans and the rate basis.
+
 - MCP text presentation now comes from the shared library `agent-mcp-presentation`
   (github.com/DKotsyuba/agent-mcp-libs, pinned by commit) instead of the private
   copy `crates/mcp-presentation`; rendered output is unchanged.

@@ -6,8 +6,17 @@ use. A missing or invalid config prevents initial startup; an invalid later
 revision does not replace the last valid settings and the affected polling
 round is skipped. Configuration is re-read at each collection round.
 
-`interval_seconds` defaults to 300 and `sample_retention` to 1000. Each
-`[[sources]]` entry binds a global `account`, a provider alias, an `auth_family`,
+`interval_seconds` defaults to 300 and `sample_retention` to 1000.
+`sample_retention` budgets the global newest rows. For each physical window
+(account, lane, source, and window) with a future reset, storage also keeps its
+latest row and the first usable sample in each UTC hour of the current cycle.
+Samples more than 31 days before reset use UTC day buckets. Sparse history
+extends at most 374 days before reset, covering the longest supported provider
+period and its reset tolerance. Active exhaustion latches retain their latest
+membership row independently of both budgets. Existing databases retain their
+schema and build sparse coverage from available and newly collected samples.
+
+Each `[[sources]]` entry binds a global `account`, a provider alias, an `auth_family`,
 a credential reference, a harness, a model list and, for `limits_source = "exec"`,
 an external collector. A source with `limits_source = "none"` has no collector;
 its configured models remain visible with unknown quota. `execution = "service"`
