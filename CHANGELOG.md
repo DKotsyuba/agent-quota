@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.5.1
+
 ### Added
 
 - Account identity: every account of `snapshot` and `pace_snapshot` can carry an
