@@ -7,11 +7,9 @@
 //! Callers must signal shutdown and await `serve`; dropping its future is not a
 //! substitute for joining synchronous handlers that have already started.
 
-use std::ffi::CString;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::future::Future;
 use std::io::{self, Write};
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -428,8 +426,7 @@ fn validate_request(request: &Request) -> Result<(), &'static str> {
 
 /// Retrieves the service identity without reading environment or credentials.
 pub(crate) fn owner_uid() -> u32 {
-    // SAFETY: geteuid has no pointer arguments or preconditions.
-    unsafe { libc::geteuid() }
+    agent_mcp_fs::effective_uid()
 }
 
 /// Authorizes only the owning UID or an explicitly configured additional UID.
@@ -589,6 +586,9 @@ fn same_inode(left: &Metadata, right: &Metadata) -> bool {
 }
 
 /// Requires an existing real owner-controlled directory; never changes its mode.
+/// Kept local rather than the shared `agent-mcp-fs` directory policy, which also
+/// refuses a symlink in any ancestor; trusted aliases above the socket directory
+/// (macOS `/var`, `/tmp`) stay accepted here.
 fn directory(path: &Path, shared: bool) -> Result<Metadata, String> {
     let metadata = fs::symlink_metadata(path).map_err(|_| "unsafe_socket_directory")?;
     if !metadata.is_dir() || metadata.uid() != owner_uid() || metadata.mode() & 0o022 != 0 {
@@ -680,34 +680,28 @@ impl Drop for Staging {
 }
 
 /// Publishes a fully permissioned socket without overwriting any competing entry.
+/// Both parents are opened once and the exclusive rename of `agent-mcp-fs` is issued
+/// relative to them, so a later rename of a parent cannot redirect the publication.
+/// The parents keep the trust they had before: an opened ancestor may be an alias.
 pub(crate) fn publish(source: &Path, destination: &Path) -> Result<(), String> {
-    let source = CString::new(source.as_os_str().as_bytes()).map_err(|_| "socket_bind_failed")?;
-    let destination =
-        CString::new(destination.as_os_str().as_bytes()).map_err(|_| "socket_bind_failed")?;
-    #[cfg(target_os = "linux")]
-    // SAFETY: both path pointers are valid NUL-terminated strings; AT_FDCWD
-    // requires no descriptor ownership. NOREPLACE preserves any existing entry.
-    let result = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            source.as_ptr(),
-            libc::AT_FDCWD,
-            destination.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
+    // One fixed code for every failure, an occupied destination and an unsupported
+    // host included; the syscall detail never reaches a caller.
+    let failure = || Err("socket_publish_failed".to_owned());
+    let (Some(source_name), Some(destination_name)) = (source.file_name(), destination.file_name())
+    else {
+        return failure();
     };
-    #[cfg(target_os = "macos")]
-    // SAFETY: both path pointers are valid NUL-terminated strings and RENAME_EXCL
-    // atomically refuses to replace another entry.
-    let result =
-        unsafe { libc::renamex_np(source.as_ptr(), destination.as_ptr(), libc::RENAME_EXCL) };
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let result = -1;
-    if result == 0 {
-        Ok(())
-    } else {
-        Err("socket_publish_failed".into())
-    }
+    let (Some(source_parent), Some(destination_parent)) = (source.parent(), destination.parent())
+    else {
+        return failure();
+    };
+    let (Ok(source_dir), Ok(destination_dir)) =
+        (File::open(source_parent), File::open(destination_parent))
+    else {
+        return failure();
+    };
+    agent_mcp_fs::rename_noreplace_at(&source_dir, source_name, &destination_dir, destination_name)
+        .map_err(|_| "socket_publish_failed".to_owned())
 }
 
 /// Acquires ownership, recovers a stale socket and publishes the protected endpoint.

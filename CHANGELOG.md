@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### Changed
+
+- `cargo xtask` takes workspace discovery, helper commands, managed-tree checks, test scratch
+  and release text helpers from the shared library `agent-mcp-xtask` (github.com/DKotsyuba/agent-mcp-libs,
+  pinned by commit). Commands, their output and error messages are unchanged. Differences from
+  the previous private helpers: non-`gh` helpers (including the `cargo` acceptance runs of
+  `release publish`) now also drop the Actions token and command-file variables; a helper that
+  cannot be waited on is reaped; the stale test-scratch sweep removes only
+  `xtask-<pid>-<pidns>-<16 hex>` directories of exited processes and leaves older or
+  oddly named entries alone; and the doctest gate reads Cargo's per-target `doctest` flag
+  instead of looking for a library target (same result for this binary-only workspace).
+- The service takes the effective-UID lookup, the bounded ledger read and the exclusive
+  rename from the shared library `agent-mcp-fs` (same source, pinned by commit). Socket and
+  ledger publication open both parent directories once and rename relative to them, so each
+  parent must be readable by the service and an ancestor renamed during publication can no
+  longer redirect the rename. Every publication failure, an occupied destination and an
+  unsupported host included, keeps the fixed `socket_publish_failed` code, and the ledger read
+  keeps its own oversize diagnostic. The socket-directory and ledger-directory checks stay
+  local: the shared policy also refuses a symlink in any ancestor, which would reject homes
+  and socket directories under trusted aliases such as macOS `/var` or `/tmp`.
+
 ## 0.5.2
 
 ### Added

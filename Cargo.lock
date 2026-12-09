@@ -15,6 +15,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-mcp-fs"
+version = "0.1.0"
+source = "git+https://github.com/DKotsyuba/agent-mcp-libs?rev=6812de73119afb8640e6bd9d215d0352aaa1331d#6812de73119afb8640e6bd9d215d0352aaa1331d"
+dependencies = [
+ "getrandom",
+ "rustix",
+]
+
+[[package]]
 name = "agent-mcp-presentation"
 version = "0.1.0"
 source = "git+https://github.com/DKotsyuba/agent-mcp-libs?rev=bab67012f88415827031f34c1d8fac1ebb94f0f8#bab67012f88415827031f34c1d8fac1ebb94f0f8"
@@ -25,10 +34,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-mcp-xtask"
+version = "0.1.0"
+source = "git+https://github.com/DKotsyuba/agent-mcp-libs?rev=cdb7d3a157498562b8256f020305234512824e76#cdb7d3a157498562b8256f020305234512824e76"
+dependencies = [
+ "serde_json",
+ "toml",
+]
+
+[[package]]
 name = "agent-quota"
 version = "0.5.2"
 dependencies = [
  "agent-mcp-delivery",
+ "agent-mcp-fs",
  "agent-mcp-presentation",
  "clap",
  "fs2",
@@ -1405,6 +1424,7 @@ name = "xtask"
 version = "0.5.2"
 dependencies = [
  "agent-mcp-delivery",
+ "agent-mcp-xtask",
  "clap",
  "semver",
  "serde",

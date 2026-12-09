@@ -12,9 +12,10 @@ edit it by hand.
 
 - libsqlite3-sys bundles the SQLite C amalgamation, which is in the public domain (https://sqlite.org/copyright.html). The crate itself is covered by its license text below.
 
-## Packages (109)
+## Packages (110)
 
 - agent-mcp-delivery 0.1.0 (MIT) [1]
+- agent-mcp-fs 0.1.0 (MIT) [1]
 - agent-mcp-presentation 0.1.0 (MIT) [1]
 - anstream 1.0.0 (MIT OR Apache-2.0) [2] [3]
 - anstyle 1.0.14 (MIT OR Apache-2.0) [2] [3]
@@ -126,7 +127,7 @@ edit it by hand.
 
 ## License texts
 
-### [1] used by: agent-mcp-delivery 0.1.0, agent-mcp-presentation 0.1.0
+### [1] used by: agent-mcp-delivery 0.1.0, agent-mcp-fs 0.1.0, agent-mcp-presentation 0.1.0
 
 MIT License
 
