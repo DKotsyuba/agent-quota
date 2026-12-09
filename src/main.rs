@@ -128,6 +128,20 @@ enum Commands {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
+    /// Report a failed external probe's allowlisted code to a service owned by this OS user.
+    IngestFailure {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        provider: String,
+        #[arg(long)]
+        source: String,
+        /// Fixed probe failure code such as `credential_logged_out`.
+        #[arg(long)]
+        code: String,
+    },
     /// Ask the service to redeem one banked reset credit; needs --allow-redeem-uid.
     Redeem {
         #[arg(long)]
@@ -945,6 +959,11 @@ async fn ingest_service(socket: Option<PathBuf>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    ingest_send(&path, observation).await
+}
+
+/// Sends one owner-only ingest request and prints its result.
+async fn ingest_send(path: &std::path::Path, observation: serde_json::Value) -> ExitCode {
     let request = ipc::Request {
         version: 1,
         method: "ingest".into(),
@@ -953,13 +972,35 @@ async fn ingest_service(socket: Option<PathBuf>) -> ExitCode {
         observation: Some(observation),
         ..Default::default()
     };
-    match ipc::request(&path, &request, ipc::owner_uid()).await {
+    match ipc::request(path, &request, ipc::owner_uid()).await {
         Ok(ipc::Reply::Result { result, .. }) => print_json(result),
         Ok(ipc::Reply::Error { error, .. }) | Err(error) => {
             eprintln!("quota ingest: {error}");
             ExitCode::FAILURE
         }
     }
+}
+
+/// Reports one allowlisted probe failure code; the service refuses any other text.
+async fn ingest_failure_service(
+    socket: Option<PathBuf>,
+    account: String,
+    provider: String,
+    source: String,
+    code: String,
+) -> ExitCode {
+    let path = match socket_path(socket) {
+        Ok(path) => path,
+        Err(code) => {
+            eprintln!("quota ingest: {code}");
+            return ExitCode::FAILURE;
+        }
+    };
+    ingest_send(
+        &path,
+        delegated::failure_envelope(&account, &provider, &source, &code),
+    )
+    .await
 }
 
 /// Sends one redemption-related request and returns its verified result.
@@ -1579,6 +1620,13 @@ async fn main() -> ExitCode {
             }
         }
         Commands::Ingest { socket } => ingest_service(socket).await,
+        Commands::IngestFailure {
+            socket,
+            account,
+            provider,
+            source,
+            code,
+        } => ingest_failure_service(socket, account, provider, source, code).await,
         Commands::Redeem {
             socket,
             server_uid,

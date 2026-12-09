@@ -41,11 +41,19 @@ The probe's diagnostic line is written to a root-private file in the lock
 directory and removed after the run. Only an allowlisted fixed code is appended
 to the journal message, for example
 `quota owner collection: probe failed: credential_expired`,
+`...: credential_logged_out` (the provider ended the login),
 `...: credential_refresh_failed`, `...: credential_refresh_limited`,
 `...: credential_refresh_unsupported_host`,
 `...: credential_refresh_unsupported_host (credential_refresh_policy_cache_unknown)` or
 `...: credential_refresh_cleanup_unconfirmed`. Any other
 diagnostic yields the generic `probe failed`.
+
+The same allowlisted code is also reported to the service as the service user
+(`agent-quota ingest-failure`, one short best-effort call that does not change the
+failure or the exit status), so `service-status`, the snapshots and the hook show
+for example `LOGGED OUT since 07:46` instead of silently aging data (see
+[probe failures](api.md#probe-failures)). A service without this method simply
+refuses the call. Install the matching launcher and binary together.
 
 For a Claude login, `refresh_oauth = true` in the source's `[sources.harness]`
 lets the probe renew a token near expiry through one isolated print-mode turn of

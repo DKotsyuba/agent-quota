@@ -2,6 +2,42 @@
 
 ## Unreleased
 
+## 0.5.2
+
+### Added
+
+- Logged-out detection. The probe tells an ended Claude login apart from other credential
+  problems and fails with the new fixed code `credential_logged_out` when the credential
+  file records `loginEnded`, holds neither an access nor a refresh token, or has an expired
+  refresh token and an access token that cannot be used. The code is allowlisted in the
+  owner-collect launcher and never carries a field of the file. Before 0.5.2 this case was
+  `credential_unavailable`, indistinguishable from a missing or unreadable store.
+- Probe failures reach the service. The launcher now reports the allowlisted code of a
+  failed probe through the new owner-only `agent-quota ingest-failure` command (the existing
+  `ingest` method with a `failure` report; it carries no observation and is best effort, so
+  an older service or a refused report never changes the probe's own outcome). The service
+  keeps the last failure per account and source (`code`, `since`, `updated_at`) in an
+  additive table, restarts `since` only when the code changes, and deletes the row when a
+  collection succeeds. A change advances the capacity revision. In-process collection
+  records and clears failures the same way.
+- `status` (and `agent-quota service-status`) lists `probe_failures`; every account of
+  `snapshot` and `pace_snapshot` carries an optional `probe_failures` array, and each
+  provider of `pace_capacity` an optional `probe_failures` array with `code`, `since`,
+  `login_hint` and the owner-set `account_title`. All fields are additive and omitted when
+  nothing failed, so existing clients keep working. The legacy `capacity` read is unchanged.
+- The `UserPromptSubmit` hook says why a provider has no usable data, for example
+  `claude · LOGGED OUT since 07:46 — run /login for account Claude Max (work)`, instead of
+  `unknown 5h (stale: 1h old)`. A provider that still has fresh data keeps its line and
+  gets the failure appended; other codes read `probe failing since 07:46: <code>`.
+- New optional source key `login_hint` (at most 128 bytes, printable) replaces the default
+  `log in again` in that line, for example `login_hint = "run /login"`.
+
+### Upgrade
+
+- The launcher script changed: run `agent-quota export-assets` and install the new
+  `agent-quota-owner-collect.sh` together with the new binary, or failures stay unreported.
+  Without it the service and hook work as before.
+
 ## 0.5.1
 
 ### Added

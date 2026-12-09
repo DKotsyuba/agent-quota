@@ -165,6 +165,26 @@ extra network call. A file that is missing, unreadable or malformed just leaves
 the identity unknown. A custom collector that wants an identity can emit it as
 documented in the API.
 
+## Login hint
+
+`login_hint = "run /login"` on a `[[sources]]` entry (optional; at most 128 UTF-8
+bytes, printable, no leading or trailing space) is the instruction the hook and
+`status` show while the login behind that source has ended (`credential_logged_out`,
+see [probe failures](api.md#probe-failures)). Without it the hook says
+`log in again`. Put the exact command or step for that account, for example the
+`/login` of the right Claude profile:
+
+```toml
+[[sources]]
+account = "acct-claude"
+title = "Claude Max (work)"
+login_hint = "run /login"
+```
+
+The hook then reads `claude · LOGGED OUT since 07:46 — run /login for account
+Claude Max (work)`. The text is cosmetic: it does not affect collection or ranking.
+Changing it changes the configuration revision like any edit.
+
 ## Owner priority
 
 Runtime provider rules (a factor in 0.5–3.0 or "do not use") are stored in the

@@ -19,6 +19,10 @@ use std::{
 pub const CREDENTIAL_UNAVAILABLE: &str = "credential_unavailable";
 /// Fixed error for a Claude OAuth access token at or past its recorded expiry.
 pub const CREDENTIAL_EXPIRED: &str = "credential_expired";
+/// Fixed error when the provider ended the Claude login: the credential file records an ended
+/// login (`loginEnded`), holds neither token, or its refresh token has expired. Only `/login`
+/// restores it.
+pub const CREDENTIAL_LOGGED_OUT: &str = "credential_logged_out";
 /// Fixed error when the configured Claude CLI left an expired OAuth login unrenewed.
 pub const CREDENTIAL_REFRESH_FAILED: &str = "credential_refresh_failed";
 /// Fixed error when the renewal attempt cap prevented renewing an expired OAuth login.
@@ -78,11 +82,17 @@ impl fmt::Debug for ClaudeLogin {
 impl ClaudeLogin {
     /// Reads renewal facts from the selected Linux credential file without Keychain fallback.
     pub(crate) fn state(&self) -> Result<OAuthState, &'static str> {
-        oauth_document(&read_private_file(
-            &self.directory.join(".credentials.json"),
-        )?)
-        .map(|(_, state)| state)
-        .ok_or(CREDENTIAL_UNAVAILABLE)
+        let document = read_private_file(&self.directory.join(".credentials.json"))?;
+        if let Some((_, state)) = oauth_document(&document)
+            && !login_ended(&document, None)
+        {
+            return Ok(state);
+        }
+        Err(if login_ended(&document, None) {
+            CREDENTIAL_LOGGED_OUT
+        } else {
+            CREDENTIAL_UNAVAILABLE
+        })
     }
 }
 
@@ -313,9 +323,20 @@ impl CredentialRef {
                 let login = self
                     .claude_login(app_home, runtime_home, native_directory)?
                     .ok_or(CREDENTIAL_UNAVAILABLE)?;
-                let document = claude_document(&login.directory, login.overridden)
-                    .ok_or(CREDENTIAL_UNAVAILABLE)?;
+                let Some(document) = claude_document(&login.directory, login.overridden) else {
+                    // Nothing usable: tell an ended login apart from any other store problem.
+                    let ended = read_private_file(&login.directory.join(".credentials.json"))
+                        .is_ok_and(|document| login_ended(&document, Some(at)));
+                    return Err(if ended {
+                        CREDENTIAL_LOGGED_OUT
+                    } else {
+                        CREDENTIAL_UNAVAILABLE
+                    });
+                };
                 let (token, state) = oauth_document(&document).ok_or(CREDENTIAL_UNAVAILABLE)?;
+                if login_ended(&document, Some(at)) {
+                    return Err(CREDENTIAL_LOGGED_OUT);
+                }
                 if state.expired(at) {
                     return Err(CREDENTIAL_EXPIRED);
                 }
@@ -495,6 +516,51 @@ fn oauth_document(document: &str) -> Option<(String, OAuthState)> {
             .all(|name| value.get(name).is_none_or(Value::is_null)),
     };
     Some((token, state))
+}
+
+/// Whether a Claude OAuth document records an ended login. Nothing of the document is retained.
+///
+/// True when `loginEnded` carries a value, when the OAuth object holds neither an access nor a
+/// refresh token, or, with a clock, when the refresh token has expired and the access token
+/// cannot be used either. Without a clock only the static signals apply.
+fn login_ended(document: &str, at: Option<f64>) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(document) else {
+        return false;
+    };
+    let oauth = value
+        .get("claudeAiOauth")
+        .filter(|nested| nested.is_object())
+        .unwrap_or(&value);
+    let ended = |field: Option<&Value>| match field {
+        None | Some(Value::Null | Value::Bool(false)) => false,
+        Some(Value::String(text)) => !text.is_empty(),
+        Some(_) => true,
+    };
+    if ended(oauth.get("loginEnded")) || ended(value.get("loginEnded")) {
+        return true;
+    }
+    let present = |name: &str| oauth.get(name).is_some();
+    let empty = |name: &str| {
+        oauth
+            .get(name)
+            .is_none_or(|field| field.is_null() || field.as_str().is_some_and(str::is_empty))
+    };
+    if (present("accessToken") || present("refreshToken"))
+        && empty("accessToken")
+        && empty("refreshToken")
+    {
+        return true;
+    }
+    let Some(at) = at else {
+        return false;
+    };
+    let past = |name: &str| {
+        oauth
+            .get(name)
+            .and_then(Value::as_i64)
+            .is_some_and(|expiry| expiry > 0 && expiry as f64 / 1000.0 <= at)
+    };
+    past("refreshTokenExpiresAt") && (empty("accessToken") || past("expiresAt"))
 }
 
 /// Extracts only a bounded nonempty access token; parse failures never expose the document.
@@ -776,6 +842,100 @@ mod tests {
             &json!(""),
             &json!({"auth":{"kind":"native_login"}})
         ));
+    }
+
+    /// Ended logins are told apart from other credential problems without keeping or echoing
+    /// any field of the document; unreadable stores and foreign shapes stay unavailable.
+    #[test]
+    fn logged_out_documents_are_classified_without_exposing_fields() {
+        let far = 4_102_444_800_000_i64;
+        let ended = [
+            (
+                r#"{"claudeAiOauth":{"accessToken":"","refreshToken":"","loginEnded":"time_limit"}}"#,
+                None,
+            ),
+            (
+                r#"{"claudeAiOauth":{"accessToken":"SYNTHETIC_SECRET_CANARY","loginEnded":"time_limit"}}"#,
+                None,
+            ),
+            (
+                r#"{"loginEnded":"time_limit","claudeAiOauth":{"accessToken":"SYNTHETIC_SECRET_CANARY"}}"#,
+                None,
+            ),
+            (
+                r#"{"claudeAiOauth":{"accessToken":"","refreshToken":""}}"#,
+                None,
+            ),
+            (
+                r#"{"claudeAiOauth":{"accessToken":"SYNTHETIC_SECRET_CANARY","refreshToken":"SYNTHETIC_SECRET_CANARY","expiresAt":1000,"refreshTokenExpiresAt":2000}}"#,
+                Some(5.0),
+            ),
+            (
+                r#"{"claudeAiOauth":{"accessToken":"","refreshToken":"SYNTHETIC_SECRET_CANARY","refreshTokenExpiresAt":2000}}"#,
+                Some(5.0),
+            ),
+        ];
+        for (document, at) in ended {
+            assert!(login_ended(document, at.or(Some(5.0))), "{document}");
+        }
+        // Time based signals need a clock; the static ones do not.
+        assert!(!login_ended(
+            r#"{"claudeAiOauth":{"accessToken":"SYNTHETIC_SECRET_CANARY","refreshToken":"SYNTHETIC_SECRET_CANARY","expiresAt":1000,"refreshTokenExpiresAt":2000}}"#,
+            None
+        ));
+        let live = format!(
+            r#"{{"claudeAiOauth":{{"accessToken":"SYNTHETIC_SECRET_CANARY","refreshToken":"SYNTHETIC_SECRET_CANARY","expiresAt":{far},"refreshTokenExpiresAt":{far},"loginEnded":null}}}}"#
+        );
+        let renewable = format!(
+            r#"{{"claudeAiOauth":{{"accessToken":"SYNTHETIC_SECRET_CANARY","refreshToken":"SYNTHETIC_SECRET_CANARY","expiresAt":1000,"refreshTokenExpiresAt":{far},"loginEnded":""}}}}"#
+        );
+        for document in [
+            live.as_str(),
+            renewable.as_str(),
+            r#"{"claudeAiOauth":{"accessToken":"SYNTHETIC_SECRET_CANARY"}}"#,
+            r#"{"claudeAiOauth":{"loginEnded":false}}"#,
+            r#"{"claudeAiOauth":{}}"#,
+            "{}",
+            "[]",
+            "not json",
+            "",
+        ] {
+            assert!(!login_ended(document, Some(5.0)), "{document}");
+        }
+        // End to end through a private native login directory.
+        let directory = tempfile::tempdir().unwrap();
+        let store = directory.path().join(".credentials.json");
+        let reference: CredentialRef = "native:claude-code".parse().unwrap();
+        let auth = |at: f64| reference.auth(None, None, Some(directory.path()), at);
+        let write = |document: &str, mode: u32| {
+            std::fs::write(&store, document).unwrap();
+            std::fs::set_permissions(&store, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        write(
+            r#"{"claudeAiOauth":{"accessToken":"","refreshToken":"","loginEnded":"time_limit"}}"#,
+            0o600,
+        );
+        assert_eq!(auth(1.0), Err(CREDENTIAL_LOGGED_OUT));
+        let login = reference
+            .claude_login(None, None, Some(directory.path()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(login.state(), Err(CREDENTIAL_LOGGED_OUT));
+        // A store the service may not trust is never read for a logout verdict.
+        write(
+            r#"{"claudeAiOauth":{"accessToken":"","refreshToken":"","loginEnded":"time_limit"}}"#,
+            0o644,
+        );
+        assert_eq!(auth(1.0), Err(CREDENTIAL_UNAVAILABLE));
+        assert_eq!(login.state(), Err(CREDENTIAL_UNAVAILABLE));
+        write("not json", 0o600);
+        assert_eq!(auth(1.0), Err(CREDENTIAL_UNAVAILABLE));
+        write(&renewable, 0o600);
+        assert_eq!(auth(5_000_000.0), Err(CREDENTIAL_EXPIRED));
+        write(&live, 0o600);
+        let value = auth(5.0).unwrap();
+        assert_eq!(value["kind"], "token");
+        assert_eq!(login.state().unwrap().expires_at_ms, Some(far));
     }
 
     #[cfg(not(target_os = "macos"))]

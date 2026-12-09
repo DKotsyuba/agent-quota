@@ -24,8 +24,9 @@ For `snapshot`, omitted or empty `accounts` means all configured accounts;
 `model` is optional and matches a configured or native model name. The result is
 `{"version":1,"result":{...}}`; a failure is
 `{"version":1,"error":"safe_code"}`. `status` reports the latest collection
-round, external-ingest status and service binary version. Older builds may
-omit the version. `scope_options` returns bounded configured `accounts` and
+round, external-ingest status, `probe_failures` (the last failed probe per
+account and source) and service binary version. Older builds may omit the
+version and `probe_failures`. `scope_options` returns bounded configured `accounts` and
 `models` samples for narrowing oversized reads. `more_accounts` and
 `more_models` indicate samples with additional candidates.
 The client must reject unsupported protocol or snapshot schema versions and
@@ -224,7 +225,9 @@ known, and the whole object is omitted when nothing is known:
 Identity is never a secret and never a UUID: tokens, keys, provider account or
 organization ids and every other login field stay out of the contract. Texts are
 trimmed, printable UTF-8. It is informational: no ranking reads it, and
-`capacity`, `pace_capacity`, the hook and the MCP tools never carry it. A consumer
+`capacity`, `pace_capacity`, the hook and the MCP tools never carry it (the one
+exception is the owner-set `title`, published as `account_title` only while that
+account's [probe fails](#probe-failures)). A consumer
 should show `title`, else `plan` and `email`, and treat every field as optional.
 
 Version-1 collector output accepts the same object under `identity`, with
@@ -241,6 +244,46 @@ revision for it. Which provider yields which fields:
 | Codex | `plan`, `email`, `organization` | `planType` of the rate-limit response, else the `chatgpt_plan_type` claim; `email` and the default organization's title from the local `auth.json` ID token claims (decoded, never emitted). |
 | GLM | `plan` | `level` of the quota response, when present. |
 | OpenCode Go | none | The usage response names no plan; use `title`. |
+
+## Probe failures
+
+When a credential-owner probe fails with an allowlisted code, the launcher reports it
+and the service keeps the last failure per account and collector source until a
+collection of that source succeeds. `status` lists them, with the configured provider
+and `login_hint`:
+
+```json
+"probe_failures":[{"account":"acct","provider":"claude","source":"claude-oauth-usage",
+  "code":"credential_logged_out","since":1796209200.0,"updated_at":1796212500.0,
+  "login_hint":"run /login"}]
+```
+
+Every account of `snapshot` and `pace_snapshot` carries the same objects (without
+`account` and `provider`) as an optional `probe_failures` array, and every provider
+of `pace_capacity` (and of the capacity inside `pace_snapshot`) an optional array of
+`{code, since, login_hint?, account_title?}`. They are omitted when nothing failed, so
+consumers that ignore unknown fields are unaffected. The legacy `capacity` read never
+carries them. A failure change advances the capacity `revision`.
+
+`since` is when the code began to repeat without a success; a different code restarts
+it. `code` is one of `credential_unavailable`, `credential_expired`,
+`credential_logged_out` (the provider ended the login: only a new login helps),
+`credential_refresh_failed`, `credential_refresh_limited`,
+`credential_refresh_unsupported_host` (also with the suffix
+` (credential_refresh_policy_cache_unknown)`), `credential_refresh_cleanup_unconfirmed`,
+`external_probe_failed`, `external_config_invalid`, `external_source_unavailable`,
+`collector_output_invalid`, `collector_output_empty` and
+`collector_output_contains_credential`. Treat unknown codes as a generic failure. No
+secret, file content or free-form diagnostic is ever stored or published. Only
+configured sources are listed. `login_hint` and `account_title` are the owner's text
+from the configuration (`login_hint`, `title`); the hook shows them so an agent can tell
+its owner which login to renew.
+
+The report is an owner-only `ingest` request whose `observation` is
+`{"version":1,"account":…,"provider":…,"source":…,"failure":{"code":…}}`; the service
+checks the exact external binding and the allowlist and refuses anything else. The CLI
+form is `agent-quota ingest-failure --socket … --account … --provider … --source …
+--code …`.
 
 ## Capacity order
 
@@ -887,6 +930,7 @@ provider text or any other free value:
   `redeem_script_unavailable`, `redeem_request_invalid`,
   `redeem_not_configured`, `config_unavailable`, `clock_invalid`,
   `owner_guard_unavailable`, `credential_unavailable`, `credential_expired`,
+  `credential_logged_out`,
   `credential_refresh_failed`, `credential_refresh_limited`,
   `credential_refresh_unsupported_host`,
   `credential_refresh_cleanup_unconfirmed`.

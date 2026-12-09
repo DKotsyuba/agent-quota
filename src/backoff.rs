@@ -279,6 +279,7 @@ fn safe_failure_issue(issue: &str) -> bool {
         "collector_output_invalid",
         "collector_output_contains_credential",
         CREDENTIAL_UNAVAILABLE,
+        "credential_logged_out",
         STORE_FAILED,
     ];
     KNOWN.contains(&issue)

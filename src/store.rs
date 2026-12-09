@@ -12,9 +12,11 @@ use crate::quota::{
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
+mod failure;
 mod plan;
 mod priority;
 mod redeem;
+pub use failure::ProbeFailure;
 pub use priority::PriorityError;
 #[cfg(test)]
 pub use redeem::CLAIM_TTL_SECONDS as REDEEM_CLAIM_TTL_SECONDS;
@@ -159,6 +161,8 @@ pub struct AccountQuotaHistory {
     pub identity: Option<AccountIdentity>,
     /// Pace hysteresis anchors keyed by exact `(lane, source, window)`.
     pub pace_anchors: BTreeMap<(String, String, String), Anchor>,
+    /// Last probe failure per collector source of this account, ordered by source.
+    pub probe_failures: Vec<ProbeFailure>,
 }
 
 /// An owned SQLite connection to this application's versioned quota database.
@@ -333,6 +337,7 @@ impl QuotaStore {
              source TEXT NOT NULL, window_id TEXT NOT NULL, observed_at REAL NOT NULL, reset_at REAL,\
              state TEXT NOT NULL, PRIMARY KEY(account_id,quota_key,source,window_id));",
         )?;
+        Self::failure_schema(&tx)?;
         Self::redeem_schema(&tx)?;
         Self::priority_schema(&tx)?;
         Self::plan_schema(&tx)?;
@@ -526,6 +531,7 @@ impl QuotaStore {
             }
             anchors
         };
+        let probe_failures = failure::probe_failures_on(&tx, Some(account))?;
         tx.commit()?;
         Ok(AccountQuotaHistory {
             revision,
@@ -535,6 +541,7 @@ impl QuotaStore {
             credit_balance,
             identity,
             pace_anchors,
+            probe_failures,
         })
     }
 }

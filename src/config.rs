@@ -18,7 +18,9 @@
 pub use crate::credentials::HarnessId;
 use crate::{
     collector::CollectorBinding,
-    credentials::{CREDENTIAL_EXPIRED, CREDENTIAL_UNAVAILABLE, CredentialRef},
+    credentials::{
+        CREDENTIAL_EXPIRED, CREDENTIAL_LOGGED_OUT, CREDENTIAL_UNAVAILABLE, CredentialRef,
+    },
     quota::{AccountId, MAX_OUTPUT_MODELS},
     redeem::RedeemBinding,
 };
@@ -168,6 +170,11 @@ pub struct SourceConfig {
     /// as `identity.title`; at most 128 bytes, printable and nonblank. Cosmetic only.
     #[serde(default)]
     pub title: Option<String>,
+    /// Optional owner-written instruction shown while this source's login has ended
+    /// (`credential_logged_out`), for example `run /login`; at most 128 bytes, printable
+    /// and nonblank. Without it the views say `log in again`. Cosmetic only.
+    #[serde(default)]
+    pub login_hint: Option<String>,
     /// Quota acquisition mode; omitted means executable collection.
     #[serde(default)]
     pub limits_source: LimitsSource,
@@ -456,6 +463,14 @@ impl SourceConfig {
         if !positive_finite(self.priority_multiplier) {
             return Err("source_ranking_invalid".into());
         }
+        if self.login_hint.as_deref().is_some_and(|hint| {
+            hint.is_empty()
+                || hint.len() > 128
+                || hint.trim() != hint
+                || hint.chars().any(char::is_control)
+        }) {
+            return Err("source_login_hint_invalid".into());
+        }
         if self.title.as_deref().is_some_and(|title| {
             title.is_empty()
                 || title.len() > 128
@@ -532,7 +547,8 @@ impl SourceConfig {
     /// Builds version-1 private collector stdin; never log, persist or return this value to users.
     /// Native Codex passes a home directory; all other supported stores pass only their token.
     /// Refuses unobserved sources before any credential lookup. Credential failures return
-    /// `credential_unavailable`, or `credential_expired` for an expired Claude OAuth token.
+    /// `credential_unavailable`, `credential_expired` for an expired Claude OAuth token, or
+    /// `credential_logged_out` for a Claude login the provider ended.
     pub fn context(&self, at: f64) -> Result<Value, &'static str> {
         if !at.is_finite() || at < 0.0 {
             return Err("collector_input_invalid");
@@ -550,7 +566,7 @@ impl SourceConfig {
                 at,
             )
             .map_err(|code| {
-                if code == CREDENTIAL_EXPIRED {
+                if code == CREDENTIAL_EXPIRED || code == CREDENTIAL_LOGGED_OUT {
                     code
                 } else {
                     CREDENTIAL_UNAVAILABLE
@@ -724,6 +740,30 @@ source = "provider-quota"
             "1".to_owned(),
         ] {
             assert!(titled(&bad).is_err(), "{bad}");
+        }
+    }
+
+    /// A login hint is optional, bounded and printable; it does not change the collection plan.
+    #[test]
+    fn login_hint_is_optional_bounded_and_printable() {
+        let default = QuotaConfig::parse(fixture()).unwrap();
+        assert_eq!(default.sources[0].login_hint, None);
+        let hinted = |hint: &str| {
+            QuotaConfig::parse(
+                &fixture().replace("[[sources]]", &format!("[[sources]]\nlogin_hint = {hint}")),
+            )
+        };
+        let config = hinted("\"run /login\"").unwrap();
+        assert_eq!(config.sources[0].login_hint.as_deref(), Some("run /login"));
+        assert_eq!(config.plan().unwrap().len(), default.plan().unwrap().len());
+        for bad in [
+            "\"\"".to_owned(),
+            "\" padded\"".to_owned(),
+            "\"line\\nbreak\"".to_owned(),
+            format!("\"{}\"", "x".repeat(129)),
+            "1".to_owned(),
+        ] {
+            assert!(hinted(&bad).is_err(), "{bad}");
         }
     }
 
