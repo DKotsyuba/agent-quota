@@ -45,7 +45,10 @@ outcome is stored as `unknown` and never retried. The service identity is
 trusted to spend credits; the credential owner only limits the rate. Redemption is not an MCP tool.
 See the [redemption API](api.md#reset-credit-redemption).
 
-Forecasts and advisory recommendations retain the agent-run calculation rules.
+Forecasts use the observed cycle-to-date burn rate for risk, ranking and pace
+projections. Long windows also publish a separate recent rate for diagnostics.
+Storage keeps sparse current-cycle evidence per physical window alongside its
+global recent buffer.
 Unknown, expired, failed, and exhausted observations remain distinguishable.
 The account-free capacity order uses Agent Run's window score and tie rules,
 with a credit adjustment for usable reset and paid capacity. A scored model

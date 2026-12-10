@@ -5,9 +5,9 @@ use crate::{
     collector,
     config::{ExecutionMode, LimitsSource, QuotaConfig, SourceConfig},
     credentials, delegated,
-    forecast::{self, Forecast, Key, Sample, WindowExplanation},
+    forecast::{self, Forecast, Key, RateEvidence, Sample, WindowExplanation},
     pace,
-    pace_view::{self, BindingView, PaceAccountView, PaceWindowView},
+    pace_view::{self, BindingView, PaceAccountView, PaceWindowView, ProbeFailureView},
     plan, priority,
     quota::{
         AccountId, CollectorScope, MAX_OUTPUT_MODELS, MAX_OUTPUT_WINDOWS,
@@ -227,9 +227,35 @@ impl Engine {
             .values()
             .cloned()
             .collect();
+        let settings = self.settings.lock().map_err(|_| "internal_error")?.clone();
+        // Only configured sources are listed; each carries its configured `login_hint`.
+        let probe_failures: Vec<Value> = self
+            .store
+            .lock()
+            .map_err(|_| "internal_error")?
+            .probe_failures()
+            .map_err(|_| "storage_error")?
+            .into_iter()
+            .filter_map(|failure| {
+                let source = settings.sources.iter().find(|source| {
+                    source.account.as_str() == failure.account
+                        && source.source().as_deref() == Some(failure.source.as_str())
+                })?;
+                let mut entry = json!({
+                    "account": failure.account, "provider": source.provider,
+                    "source": failure.source, "code": failure.code,
+                    "since": failure.since, "updated_at": failure.updated_at,
+                });
+                if let Some(hint) = &source.login_hint {
+                    entry["login_hint"] = json!(hint);
+                }
+                Some(entry)
+            })
+            .collect();
         Ok(
             json!({"product":"agent-quota", "version":env!("CARGO_PKG_VERSION"), "status":"running", "started_at":self.started_at,
-            "source_count":source_count, "last_collection":last_round, "external_collection":external}),
+            "source_count":source_count, "last_collection":last_round, "external_collection":external,
+            "probe_failures":probe_failures}),
         )
     }
 
@@ -357,9 +383,18 @@ impl Engine {
                     Ok(count) => {
                         windows = count;
                         backoff.record_success(&source.account, &source_id);
+                        if let Ok(mut store) = self.store.lock() {
+                            let _ = store.clear_probe_failure(&source.account, &source_id);
+                        }
                     }
                     Err(code) => {
                         backoff.record_failure(&source.account, &source_id, at, code.clone());
+                        if delegated::PROBE_FAILURE_CODES.contains(&code.as_str())
+                            && let Ok(mut store) = self.store.lock()
+                        {
+                            let _ =
+                                store.record_probe_failure(&source.account, &source_id, &code, at);
+                        }
                         issues.push(code);
                     }
                 }
@@ -398,6 +433,9 @@ impl Engine {
 
     /// Validates and commits one credential-owner probe without resolving its secrets.
     pub(crate) fn ingest(&self, envelope: Value) -> Result<Value, &'static str> {
+        if envelope.get("failure").is_some() {
+            return self.ingest_failure(envelope);
+        }
         let settings = self.settings.lock().map_err(|_| "internal_error")?;
         let (config, revision) =
             QuotaConfig::load_versioned(&self.config_path).map_err(|_| "config_changed")?;
@@ -431,8 +469,29 @@ impl Engine {
             accepted_at: at,
             revision: committed,
         };
+        // A collected observation ends any earlier failure of this source. Its own
+        // revision advance matters only when a failure row existed.
+        let revision = match store.clear_probe_failure(&verified.snapshot.account, &verified.source)
+        {
+            Ok(true) => committed.saturating_add(1),
+            _ => committed,
+        };
         reports.insert((account, verified.source), report);
-        Ok(json!({"stored":true,"revision":committed}))
+        Ok(json!({"stored":true,"revision":revision}))
+    }
+
+    /// Stores the allowlisted failure code of a probe that the credential owner could not
+    /// complete. The report is checked against the current configuration but carries no
+    /// observation, so it never changes quota facts.
+    fn ingest_failure(&self, envelope: Value) -> Result<Value, &'static str> {
+        let settings = self.current_settings()?;
+        let failure = delegated::verify_failure(&settings.config, envelope)
+            .map_err(|_| "invalid_observation")?;
+        let mut store = self.store.lock().map_err(|_| "internal_error")?;
+        store
+            .record_probe_failure(&failure.account, &failure.source, &failure.code, now())
+            .map_err(|_| "outcome_unknown")?;
+        Ok(json!({"stored":true,"failure":true}))
     }
 
     /// Returns the current valid configuration, or the last accepted one.
@@ -925,7 +984,9 @@ mod tests {
         let mut history = AccountQuotaHistory {
             reset_credits: Default::default(),
             credit_balance: None,
+            identity: None,
             pace_anchors: BTreeMap::new(),
+            probe_failures: Vec::new(),
             revision: 1,
             windows: vec![StoredWindow {
                 id: 1,
@@ -1004,7 +1065,9 @@ mod tests {
         let mut history = AccountQuotaHistory {
             reset_credits: Default::default(),
             credit_balance: None,
+            identity: None,
             pace_anchors: BTreeMap::new(),
+            probe_failures: Vec::new(),
             revision: 1,
             windows: vec![
                 window("limiting", 20.0, 600.0, Some(1000.0)),
@@ -1107,7 +1170,9 @@ mod tests {
         let history = AccountQuotaHistory {
             reset_credits: Default::default(),
             credit_balance: None,
+            identity: None,
             pace_anchors: BTreeMap::new(),
+            probe_failures: Vec::new(),
             revision: 1,
             windows: vec![window(2, 40.0, 10000.0), window(1, 100.0, 6400.0)],
             latches: vec![],
@@ -1211,7 +1276,9 @@ mod tests {
         let history = AccountQuotaHistory {
             reset_credits: Default::default(),
             credit_balance: None,
+            identity: None,
             pace_anchors: BTreeMap::new(),
+            probe_failures: Vec::new(),
             revision: 1,
             windows: vec![StoredWindow {
                 id: 1,
@@ -1267,7 +1334,9 @@ mod tests {
         let history = AccountQuotaHistory {
             reset_credits: Default::default(),
             credit_balance: None,
+            identity: None,
             pace_anchors: BTreeMap::new(),
+            probe_failures: Vec::new(),
             revision: 1,
             windows: vec![
                 window(3, "early", 50.0, 10000.0, 11800.0),
@@ -1465,7 +1534,9 @@ binary = "/bin/true"
         let history = AccountQuotaHistory {
             reset_credits: Default::default(),
             credit_balance: None,
+            identity: None,
             pace_anchors: BTreeMap::new(),
+            probe_failures: Vec::new(),
             revision: 0,
             windows: Vec::new(),
             latches: Vec::new(),
@@ -1550,6 +1621,7 @@ instance = "fixture-instance"
             account: account.clone(),
             models: Vec::new(),
             credit_balance: None,
+            identity: None,
             reset_credits: ResetCreditSnapshot {
                 observed_at: Some(at),
                 inventory: ResetCredits {
@@ -1840,6 +1912,64 @@ instance = "fixture-instance"
             .flat_map(|account| account["bindings"].as_array().unwrap())
             .find(|binding| binding["model"] == model)
             .unwrap()
+    }
+
+    /// A weekly burst is visible in the recent rate, while both read paths
+    /// project from the full observed cycle and still flag sustained burn.
+    #[test]
+    fn weekly_projection_uses_cycle_rate() {
+        const HOUR: f64 = 3600.0;
+        let reset = PACE_NOW + 82.0 * HOUR;
+        for (latest, before_burst, runs_out) in [(67.0, 90.0, false), (40.0, 80.0, true)] {
+            let (_root, engine) = pace_engine();
+            for (hours_ago, balance) in [(86.0, 100.0), (5.0, before_burst), (0.0, latest)] {
+                pace_record(
+                    &engine,
+                    "claude-acct",
+                    &[("secondary", "seven_day", &["opus"], balance, reset)],
+                    json!({}),
+                    PACE_NOW - hours_ago * HOUR,
+                );
+            }
+            let accounts = ["claude-acct".into()];
+            let legacy = engine.snapshot_at(&accounts, None, PACE_NOW).unwrap();
+            let legacy_window = &legacy["accounts"][0]["windows"][0];
+            assert_eq!(
+                legacy_window["evaluation"]["projected_percent"]
+                    .as_f64()
+                    .unwrap()
+                    < 0.0,
+                runs_out
+            );
+            let pace = engine.pace_snapshot_at(&accounts, None, PACE_NOW).unwrap();
+            let window = &pace["accounts"][0]["windows"][0];
+            assert_eq!(window["projection_status"], "reliable");
+            assert_eq!(window["reason_code"] == "projected_runout", runs_out);
+            assert_eq!(window["runout_at"].as_f64().unwrap() < reset, runs_out);
+            assert_eq!(
+                pace_binding_of(&pace, "opus")["pace_state"] == "conserve",
+                runs_out
+            );
+            for evidence in [&legacy_window["forecast"], window] {
+                assert_eq!(evidence["rate_basis"], "cycle");
+                assert_eq!(evidence["rate_recent"]["span_seconds"], 5.0 * HOUR);
+                assert_eq!(evidence["rate_cycle"]["span_seconds"], 86.0 * HOUR);
+                assert_eq!(
+                    evidence["burn_percent_per_hour"],
+                    evidence["rate_cycle"]["percent_per_hour"]
+                );
+                assert!(
+                    evidence["rate_recent"]["percent_per_hour"]
+                        .as_f64()
+                        .unwrap()
+                        > 4.0
+                );
+            }
+            assert_eq!(
+                pace["capacity"]["providers"][0]["models"][0]["binding_window"]["rate_basis"],
+                "cycle"
+            );
+        }
     }
 
     /// An idle 5h window and tight weekly headroom produce an eligible Claude
@@ -2874,6 +3004,359 @@ instance = "fixture-instance"
         assert_eq!(list["plan_revision"], 0);
     }
 
+    /// An engine with one external Claude source named by a title and a login hint.
+    fn external_claude_engine(extra: &str) -> (tempfile::TempDir, Arc<Engine>) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config_path = root.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!("[[sources]]\naccount = \"claude-acct\"\nprovider = \"claude\"\nauth_family = \"anthropic\"\ncredential = \"native:claude-code\"\nnative_directory = \"/synthetic\"\nexecution = \"external\"\ntitle = \"Claude Max (work)\"\n{extra}models = [{{ id = \"opus\" }}]\n[sources.harness]\nid = \"claude-code\"\nbinary = \"/bin/true\"\n[sources.collector]\ncommand = \"/bin/true\"\nsource = \"fixture-source\"\n"),
+        )
+        .unwrap();
+        let engine = Engine::open(&root.path().join("home"), &config_path).unwrap();
+        (root, engine)
+    }
+
+    /// Reports one failed probe through the owner-only ingest path.
+    fn report_failure(engine: &Engine, code: &str) -> Result<Value, &'static str> {
+        engine.ingest(crate::delegated::failure_envelope(
+            "claude-acct",
+            "claude",
+            "fixture-source",
+            code,
+        ))
+    }
+
+    /// A logged-out probe is stored per source with its start, published in the legacy and pace
+    /// snapshots, the pace order, the hook line and the status; a later collection clears it.
+    #[test]
+    fn logged_out_probe_failure_is_published_everywhere_and_cleared_by_a_success() {
+        let (_root, engine) = external_claude_engine("login_hint = \"run /login\"\n");
+        // Without a failure nothing is published and the hook keeps its unknown wording.
+        let read = engine.snapshot_at(&[], None, PACE_NOW).unwrap();
+        assert!(read["accounts"][0].get("probe_failures").is_none());
+        let before = engine.pace_capacity_at(None, PACE_NOW).unwrap();
+        assert!(before["providers"][0].get("probe_failures").is_none());
+        let revision = before["revision"].as_i64().unwrap();
+        assert_eq!(engine.status().unwrap()["probe_failures"], json!([]));
+
+        // Unknown codes, other bindings and loose fields are refused and store nothing.
+        for envelope in [
+            crate::delegated::failure_envelope(
+                "claude-acct",
+                "claude",
+                "fixture-source",
+                "SYNTHETIC_SECRET_CANARY",
+            ),
+            crate::delegated::failure_envelope(
+                "claude-acct",
+                "claude",
+                "other-source",
+                "credential_logged_out",
+            ),
+            crate::delegated::failure_envelope(
+                "other-acct",
+                "claude",
+                "fixture-source",
+                "credential_logged_out",
+            ),
+            json!({"version":1,"account":"claude-acct","provider":"claude","source":"fixture-source","failure":{"code":"credential_logged_out","detail":"x"}}),
+        ] {
+            assert_eq!(engine.ingest(envelope), Err("invalid_observation"));
+        }
+        assert_eq!(engine.status().unwrap()["probe_failures"], json!([]));
+
+        // The service stamps `since`; a repeat keeps it and another code restarts it.
+        let account: AccountId = "claude-acct".parse().unwrap();
+        let stored = |engine: &Engine| engine.store.lock().unwrap().probe_failures().unwrap();
+        assert_eq!(
+            report_failure(&engine, "credential_logged_out").unwrap()["failure"],
+            true
+        );
+        let first = stored(&engine);
+        assert_eq!(first.len(), 1);
+        assert_eq!(
+            (first[0].code.as_str(), first[0].source.as_str()),
+            ("credential_logged_out", "fixture-source")
+        );
+        report_failure(&engine, "credential_logged_out").unwrap();
+        let repeat = stored(&engine);
+        assert_eq!(repeat[0].since, first[0].since);
+        assert!(repeat[0].updated_at >= first[0].updated_at);
+        report_failure(&engine, "credential_unavailable").unwrap();
+        assert_eq!(stored(&engine)[0].code, "credential_unavailable");
+        // Pin the start so the rendering is deterministic.
+        {
+            let mut store = engine.store.lock().unwrap();
+            store
+                .clear_probe_failure(&account, "fixture-source")
+                .unwrap();
+            assert!(
+                store
+                    .record_probe_failure(
+                        &account,
+                        "fixture-source",
+                        "credential_logged_out",
+                        PACE_NOW - 3600.0
+                    )
+                    .unwrap()
+            );
+            // The same code again is not a change.
+            assert!(
+                !store
+                    .record_probe_failure(
+                        &account,
+                        "fixture-source",
+                        "credential_logged_out",
+                        PACE_NOW - 10.0
+                    )
+                    .unwrap()
+            );
+        }
+        let expected = json!({"source":"fixture-source","code":"credential_logged_out",
+            "since":PACE_NOW - 3600.0,"updated_at":PACE_NOW - 3600.0,"login_hint":"run /login"});
+        let expected = {
+            let mut value = expected;
+            value["updated_at"] = json!(PACE_NOW - 10.0);
+            value
+        };
+        let legacy = engine.snapshot_at(&[], None, PACE_NOW).unwrap();
+        assert_eq!(legacy["accounts"][0]["probe_failures"], json!([expected]));
+        let pace = engine.pace_snapshot_at(&[], None, PACE_NOW).unwrap();
+        assert_eq!(pace["accounts"][0]["probe_failures"], json!([expected]));
+        assert!(pace["accounts"][0]["identity"]["title"] == "Claude Max (work)");
+        let order = engine.pace_capacity_at(None, PACE_NOW).unwrap();
+        assert!(order["revision"].as_i64().unwrap() > revision);
+        assert_eq!(
+            order["providers"][0]["probe_failures"],
+            json!([{"code":"credential_logged_out","since":PACE_NOW - 3600.0,
+                "login_hint":"run /login","account_title":"Claude Max (work)"}])
+        );
+        assert_eq!(pace["capacity"]["providers"], order["providers"]);
+        let hook = crate::pace_view::hook_block(order, 2500).unwrap().unwrap();
+        assert!(
+            hook.text.lines().any(|line| line
+                == "claude · LOGGED OUT since 11:00 — run /login for account Claude Max (work)"),
+            "{}",
+            hook.text
+        );
+        assert!(
+            hook.text
+                .lines()
+                .filter(|line| line.starts_with("claude"))
+                .all(|line| !line.contains("unknown") && !line.contains("stale")),
+            "{}",
+            hook.text
+        );
+        // Agent-facing legacy capacity carries no failure and no account text.
+        let wire = engine.capacity_at(None, PACE_NOW).unwrap().to_string();
+        assert!(
+            !wire.contains("LOGGED")
+                && !wire.contains("logged_out")
+                && !wire.contains("Claude Max")
+        );
+
+        let status = engine.status().unwrap();
+        let failures = status["probe_failures"].as_array().unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0]["account"], "claude-acct");
+        assert_eq!(failures[0]["provider"], "claude");
+        assert_eq!(failures[0]["source"], "fixture-source");
+        assert_eq!(failures[0]["code"], "credential_logged_out");
+        assert_eq!(failures[0]["since"], PACE_NOW - 3600.0);
+        assert_eq!(failures[0]["login_hint"], "run /login");
+
+        // A collected observation ends the failure and advances the revision.
+        let now = now();
+        let revision = engine.settings.lock().unwrap().revision.clone();
+        let observation = json!({"version":1,"windows":[{"pool":"primary","window":"five_hour",
+            "models":["opus"],"remaining_percent":80,"observed_at":now,"valid_until":now + 900.0,
+            "reset_at":now + 10_000.0}]});
+        let stored_at = engine
+            .ingest(
+                json!({"version":1,"config_revision":revision,"account":"claude-acct",
+                "provider":"claude","source":"fixture-source","observation":observation}),
+            )
+            .unwrap();
+        assert_eq!(stored_at["stored"], true);
+        assert!(stored(&engine).is_empty());
+        let after = engine.pace_capacity_at(None, now).unwrap();
+        assert_eq!(after["revision"], stored_at["revision"]);
+        assert!(after["providers"][0].get("probe_failures").is_none());
+        assert!(
+            engine.snapshot_at(&[], None, now).unwrap()["accounts"][0]
+                .get("probe_failures")
+                .is_none()
+        );
+    }
+
+    /// Without a `login_hint` the generic wording applies, other failures are labeled by code,
+    /// and a failure of a source that is no longer configured is not published.
+    #[test]
+    fn probe_failure_wording_defaults_and_unconfigured_sources() {
+        let (_root, engine) = external_claude_engine("");
+        let account: AccountId = "claude-acct".parse().unwrap();
+        {
+            let mut store = engine.store.lock().unwrap();
+            store
+                .record_probe_failure(
+                    &account,
+                    "fixture-source",
+                    "credential_logged_out",
+                    PACE_NOW - 7200.0,
+                )
+                .unwrap();
+            store
+                .record_probe_failure(
+                    &account,
+                    "removed-source",
+                    "credential_logged_out",
+                    PACE_NOW - 7200.0,
+                )
+                .unwrap();
+        }
+        let read = engine.snapshot_at(&[], None, PACE_NOW).unwrap();
+        let failures = read["accounts"][0]["probe_failures"].as_array().unwrap();
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].get("login_hint").is_none());
+        assert_eq!(
+            engine.status().unwrap()["probe_failures"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let hook = |engine: &Engine| {
+            crate::pace_view::hook_block(engine.pace_capacity_at(None, PACE_NOW).unwrap(), 2500)
+                .unwrap()
+                .unwrap()
+                .text
+        };
+        assert!(
+            hook(&engine).lines().any(|line| line
+                == "claude · LOGGED OUT since 10:00 — log in again for account Claude Max (work)"),
+            "{}",
+            hook(&engine)
+        );
+        let digest = |engine: &Engine| {
+            crate::pace_view::hook_block(engine.pace_capacity_at(None, PACE_NOW).unwrap(), 2500)
+                .unwrap()
+                .unwrap()
+                .digest
+        };
+        let logged_out = digest(&engine);
+        engine
+            .store
+            .lock()
+            .unwrap()
+            .record_probe_failure(
+                &account,
+                "fixture-source",
+                "credential_expired",
+                PACE_NOW - 600.0,
+            )
+            .unwrap();
+        assert!(
+            hook(&engine)
+                .lines()
+                .any(|line| line == "claude · probe failing since 11:50: credential_expired"),
+            "{}",
+            hook(&engine)
+        );
+        // A changed failure re-delivers the hook block.
+        assert_ne!(digest(&engine), logged_out);
+        engine
+            .store
+            .lock()
+            .unwrap()
+            .clear_probe_failure(&account, "fixture-source")
+            .unwrap();
+        assert!(!hook(&engine).contains("failing") && !hook(&engine).contains("LOGGED"));
+    }
+
+    /// The observed identity and the owner-set title are published on both snapshots,
+    /// a title alone still names an account, and agent reads never carry either.
+    #[test]
+    fn identity_and_title_are_published_on_both_snapshots_only() {
+        let (root, engine) = priority_engine("[1000]");
+        let path = root.path().join("config.toml");
+        let text = std::fs::read_to_string(&path).unwrap().replace(
+            "[[sources]]\naccount = \"oc-acct\"",
+            "[[sources]]\naccount = \"oc-acct\"\ntitle = \"Fake Go Plan\"",
+        );
+        std::fs::write(&path, text).unwrap();
+        engine.reload().unwrap();
+        let find = |read: &Value, name: &str| {
+            read["accounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|account| account["account"] == name)
+                .cloned()
+                .unwrap()
+        };
+        // Only the title is known for the OpenCode account; nothing for Claude yet.
+        for read in [
+            engine.snapshot_at(&[], None, PACE_NOW).unwrap(),
+            engine.pace_snapshot_at(&[], None, PACE_NOW).unwrap(),
+        ] {
+            assert_eq!(
+                find(&read, "oc-acct")["identity"],
+                json!({"title":"Fake Go Plan"})
+            );
+            assert!(find(&read, "claude-acct").get("identity").is_none());
+        }
+        let observed = json!({"email":"fake@example.test","organization":"Fake Org",
+            "plan":"Team · Max 5x","source":"claude-config"});
+        pace_record(
+            &engine,
+            "claude-acct",
+            &claude_windows(13.0),
+            json!({"identity":observed}),
+            PACE_NOW,
+        );
+        for read in [
+            engine.snapshot_at(&[], None, PACE_NOW).unwrap(),
+            engine.pace_snapshot_at(&[], None, PACE_NOW).unwrap(),
+        ] {
+            assert_eq!(find(&read, "claude-acct")["identity"], observed);
+        }
+        // An absent field keeps the last observation; an explicit null clears it.
+        pace_record(
+            &engine,
+            "claude-acct",
+            &claude_windows(13.0),
+            json!({}),
+            PACE_NOW + 10.0,
+        );
+        let read = engine.snapshot_at(&[], None, PACE_NOW + 10.0).unwrap();
+        assert_eq!(find(&read, "claude-acct")["identity"], observed);
+        pace_record(
+            &engine,
+            "claude-acct",
+            &claude_windows(13.0),
+            json!({"identity":null}),
+            PACE_NOW + 20.0,
+        );
+        let read = engine.snapshot_at(&[], None, PACE_NOW + 20.0).unwrap();
+        assert!(find(&read, "claude-acct").get("identity").is_none());
+        pace_record(
+            &engine,
+            "claude-acct",
+            &claude_windows(13.0),
+            json!({"identity":observed}),
+            PACE_NOW + 30.0,
+        );
+        for read in [
+            engine.capacity_at(None, PACE_NOW + 30.0).unwrap(),
+            engine.pace_capacity_at(None, PACE_NOW + 30.0).unwrap(),
+        ] {
+            let text = read.to_string();
+            assert!(!text.contains("fake@example.test") && !text.contains("Fake Go Plan"));
+        }
+    }
+
     /// Compare-and-set, idempotent replay, clear, the paginated audit and the
     /// exposure on both snapshots.
     #[test]
@@ -3419,6 +3902,8 @@ struct ModelView {
     limiting_window: Option<Value>,
     remaining_percent: Option<f64>,
     burn_percent_per_hour: Option<f64>,
+    #[serde(flatten)]
+    rates: RateEvidence,
     reset_at: Option<f64>,
     risk: String,
     evidence: &'static str,
@@ -3460,9 +3945,42 @@ struct AccountView {
     /// `revision`): read as null when omitted.
     #[serde(skip_serializing_if = "Option::is_none")]
     plan: Option<Value>,
+    /// Non-secret subscription identity (`title`, `email`, `organization`, `plan`,
+    /// `source`; each optional): omitted when nothing is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    identity: Option<Value>,
+    /// Last probe failure per collector source (`source`, `code`, `since`, `updated_at`,
+    /// optional `login_hint`): omitted while every source collects normally.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    probe_failures: Vec<ProbeFailureView>,
     /// Pace windows and binding decisions, published only by the pace reads.
     #[serde(skip)]
     pace: PaceAccountView,
+}
+
+/// Merges the owner-set title with the collector-observed identity into the published
+/// object. Absent facts are omitted, and `None` means nothing is known.
+fn published_identity(
+    title: Option<&str>,
+    observed: Option<&crate::quota::AccountIdentity>,
+) -> Option<Value> {
+    let mut object = serde_json::Map::new();
+    let facts = [
+        ("title", title),
+        ("email", observed.and_then(|value| value.email.as_deref())),
+        (
+            "organization",
+            observed.and_then(|value| value.organization.as_deref()),
+        ),
+        ("plan", observed.and_then(|value| value.plan.as_deref())),
+        ("source", observed.and_then(|value| value.source.as_deref())),
+    ];
+    for (key, value) in facts {
+        if let Some(value) = value {
+            object.insert(key.to_owned(), Value::String(value.to_owned()));
+        }
+    }
+    (!object.is_empty()).then_some(Value::Object(object))
 }
 
 /// Whether a boolean is false, to omit default flags from the wire.
@@ -3554,6 +4072,14 @@ fn pace_windows(
                         && pace.remaining_percent.is_some_and(|raw| raw > *balance)
                 })
                 .map(|(shared, _)| shared.reference()),
+            rates: RateEvidence {
+                rate_basis: window
+                    .forecast
+                    .rates
+                    .rate_basis
+                    .filter(|_| pace.burn_percent_per_hour.is_some()),
+                ..window.forecast.rates
+            },
             pace,
         }
     };
@@ -3595,6 +4121,7 @@ fn pace_windows(
                 last_remaining_percent: Some(0.0),
                 latched: true,
                 capped_by: None,
+                rates: RateEvidence::default(),
                 pace,
             },
         ));
@@ -4068,6 +4595,7 @@ fn account_view_with_plan(
             limiting_window,
             remaining_percent,
             burn_percent_per_hour,
+            rates: matching.map_or_else(RateEvidence::default, |window| window.forecast.rates),
             reset_at,
             risk,
             evidence,
@@ -4082,6 +4610,25 @@ fn account_view_with_plan(
         .collect();
     let advice = advice::build_advice(&forecasts);
     let advice_key = advice::advice_key(&advice);
+    let identity = published_identity(config.account_title(account), history.identity.as_ref());
+    // Only configured sources count: a row of a removed source is not published.
+    let probe_failures: Vec<ProbeFailureView> = history
+        .probe_failures
+        .iter()
+        .filter_map(|failure| {
+            let source = config.sources.iter().find(|source| {
+                &source.account == account
+                    && source.source().as_deref() == Some(failure.source.as_str())
+            })?;
+            Some(ProbeFailureView {
+                source: failure.source.clone(),
+                code: failure.code.clone(),
+                since: failure.since,
+                updated_at: failure.updated_at,
+                login_hint: source.login_hint.clone(),
+            })
+        })
+        .collect();
     Ok(AccountView {
         reset_credits: history.reset_credits,
         credit_balance: history.credit_balance,
@@ -4093,10 +4640,14 @@ fn account_view_with_plan(
         advice_key,
         observe_only,
         plan: plan.map(plan::Plan::exposed),
+        identity: identity.clone(),
+        probe_failures: probe_failures.clone(),
         pace: PaceAccountView {
             account: account.as_str().to_owned(),
             observe_only,
             plan: plan.map(plan::Plan::exposed),
+            identity,
+            probe_failures,
             windows: pace_windows,
             bindings: pace_bindings,
         },

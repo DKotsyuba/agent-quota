@@ -5,7 +5,7 @@
 //! hysteresis anchor recorded at ingest and an evaluation clock. Reads never write
 //! history or start collection; only ingest stores anchors.
 
-use crate::forecast::{self, Forecast, Key, Sample};
+use crate::forecast::{self, Forecast, Key, MIN_PROJECTION_SPAN_SECONDS, Sample};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
@@ -23,8 +23,6 @@ const CLOCK_TOLERANCE: f64 = 0.02;
 const MONTH_ESTIMATE_SECONDS: f64 = 30.0 * 86_400.0;
 /// The monthly estimate accepts resets up to 31 days away.
 const MONTH_ESTIMATE_LIMIT_SECONDS: f64 = 31.0 * 86_400.0;
-/// Quota's existing projection evidence rule: one hour of same-cycle history.
-const MIN_PROJECTION_SPAN_SECONDS: f64 = 3600.0;
 /// Conserve when at or below this pace ratio.
 const CONSERVE_ENTRY_RATIO: f64 = 0.75;
 /// A conserving window leaves conserve only at or above this ratio.

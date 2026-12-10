@@ -114,7 +114,7 @@ pub(crate) async fn probe(
     // Only an opted-in Claude login near expiry starts its own CLI here.
     refresh::renew_if_due(&unit, home, now()?).await?;
     let context = unit.context(now()?).map_err(|code| {
-        if code == credentials::CREDENTIAL_EXPIRED {
+        if code == credentials::CREDENTIAL_EXPIRED || code == credentials::CREDENTIAL_LOGGED_OUT {
             code
         } else {
             credentials::CREDENTIAL_UNAVAILABLE
@@ -189,6 +189,87 @@ pub(crate) fn verify(
         runtime: unit.provider,
         source,
         snapshot,
+    })
+}
+
+/// Fixed probe failure codes that may be reported and stored; the launcher script allows
+/// exactly the same codes. Anything else is never retained, so no free-form diagnostic or
+/// secret can reach the service through this path.
+pub(crate) const PROBE_FAILURE_CODES: &[&str] = &[
+    credentials::CREDENTIAL_UNAVAILABLE,
+    credentials::CREDENTIAL_EXPIRED,
+    credentials::CREDENTIAL_LOGGED_OUT,
+    credentials::CREDENTIAL_REFRESH_FAILED,
+    credentials::CREDENTIAL_REFRESH_LIMITED,
+    credentials::CREDENTIAL_REFRESH_UNSUPPORTED_HOST,
+    credentials::CREDENTIAL_REFRESH_POLICY_CACHE_UNKNOWN,
+    credentials::CREDENTIAL_REFRESH_CLEANUP_UNCONFIRMED,
+    "external_probe_failed",
+    "external_config_invalid",
+    "external_source_unavailable",
+    "collector_output_invalid",
+    "collector_output_empty",
+    "collector_output_contains_credential",
+];
+
+/// Strict worker report of a failed probe; it carries no observation and no revision.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FailureEnvelope {
+    version: u8,
+    account: String,
+    provider: String,
+    source: String,
+    failure: FailureCode,
+}
+
+/// The only field a failure report may carry.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FailureCode {
+    code: String,
+}
+
+/// A failed probe checked against the broker's current configuration.
+pub(crate) struct VerifiedFailure {
+    /// Account that owns the failing source.
+    pub account: crate::quota::AccountId,
+    /// Stable source identity from the broker's configuration.
+    pub source: String,
+    /// Allowlisted failure code.
+    pub code: String,
+}
+
+/// Builds the version-1 failure report the credential-owner launcher submits.
+pub(crate) fn failure_envelope(account: &str, provider: &str, source: &str, code: &str) -> Value {
+    json!({"version":1,"account":account,"provider":provider,"source":source,"failure":{"code":code}})
+}
+
+/// Verifies a failure report: exact configured external binding and an allowlisted code.
+pub(crate) fn verify_failure(
+    config: &QuotaConfig,
+    envelope: Value,
+) -> Result<VerifiedFailure, String> {
+    serde_json::to_writer(ByteBudget(MAX_ENVELOPE_BYTES - 1), &envelope)
+        .map_err(|_| "external_envelope_too_large")?;
+    let envelope: FailureEnvelope =
+        serde_json::from_value(envelope).map_err(|_| "external_envelope_invalid")?;
+    if envelope.version != 1 {
+        return Err("external_envelope_version".into());
+    }
+    if !PROBE_FAILURE_CODES.contains(&envelope.failure.code.as_str()) {
+        return Err("external_failure_code_invalid".into());
+    }
+    let unit = binding(
+        config,
+        &envelope.account,
+        &envelope.provider,
+        &envelope.source,
+    )?;
+    Ok(VerifiedFailure {
+        source: unit.source().ok_or("external_source_unavailable")?,
+        account: unit.account,
+        code: envelope.failure.code,
     })
 }
 
@@ -403,6 +484,147 @@ source = "provider-quota"
         .unwrap_err();
         assert_eq!(error, credentials::CREDENTIAL_EXPIRED);
         assert!(!marker.exists());
+    }
+
+    /// Probes a synthetic Claude login whose private credential file holds `document`,
+    /// returning the probe error and whether the collector script ran.
+    async fn claude_probe(document: &str) -> (Option<String>, bool) {
+        let directory = tempfile::tempdir().unwrap();
+        let login = directory.path().join("claude-config");
+        std::fs::create_dir(&login).unwrap();
+        let store = login.join(".credentials.json");
+        std::fs::write(&store, document).unwrap();
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let marker = directory.path().join("collector-ran");
+        let script = directory.path().join("probe.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\n: > '{}'\nexit 1\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config = fixture()
+            .replace("provider = \"openai\"", "provider = \"claude\"")
+            .replace("auth_family = \"openai\"", "auth_family = \"anthropic\"")
+            .replace("\"native:codex\"", "\"native:claude-code\"")
+            .replace("/synthetic/codex", login.to_str().unwrap())
+            .replace("id = \"codex\"", "id = \"claude-code\"")
+            .replace("/synthetic/bin/quota", script.to_str().unwrap());
+        let path = directory.path().join("config.toml");
+        std::fs::write(&path, config).unwrap();
+        let error = probe(
+            &path,
+            directory.path(),
+            "account-one",
+            "claude",
+            "provider-quota",
+        )
+        .await
+        .err();
+        (error, marker.exists())
+    }
+
+    /// An ended Claude login is its own failure code, found before any collector runs and
+    /// without echoing a single credential field; other credential problems keep their codes.
+    #[tokio::test]
+    async fn ended_claude_login_is_reported_as_logged_out_without_secrets() {
+        let far = 4_102_444_800_000_i64;
+        let logged_out = [
+            // The incident's file: both tokens emptied and the login ended by time limit.
+            r#"{"claudeAiOauth":{"accessToken":"","refreshToken":"","expiresAt":1000,"refreshTokenExpiresAt":2000,"loginEnded":"time_limit","subscriptionType":"max"}}"#.to_owned(),
+            // The same facts at the document root.
+            r#"{"accessToken":"","refreshToken":"","loginEnded":"time_limit"}"#.to_owned(),
+            // Empty tokens without an explicit marker.
+            r#"{"claudeAiOauth":{"accessToken":"","refreshToken":""}}"#.to_owned(),
+            // Valid-looking fake tokens are refused once the login has ended.
+            format!(r#"{{"claudeAiOauth":{{"accessToken":"SYNTHETIC_ACCESS_SECRET","refreshToken":"SYNTHETIC_REFRESH_SECRET","expiresAt":{far},"loginEnded":"time_limit"}}}}"#),
+            // Expired access token and refresh token: nothing can renew it.
+            r#"{"claudeAiOauth":{"accessToken":"SYNTHETIC_ACCESS_SECRET","refreshToken":"SYNTHETIC_REFRESH_SECRET","expiresAt":1000,"refreshTokenExpiresAt":2000}}"#.to_owned(),
+            // An emptied access token with an expired refresh token.
+            r#"{"claudeAiOauth":{"accessToken":"","refreshToken":"SYNTHETIC_REFRESH_SECRET","refreshTokenExpiresAt":2000}}"#.to_owned(),
+        ];
+        for document in &logged_out {
+            let (error, ran) = claude_probe(document).await;
+            assert_eq!(
+                error.as_deref(),
+                Some(credentials::CREDENTIAL_LOGGED_OUT),
+                "{document}"
+            );
+            assert!(!ran);
+        }
+        // Expired access token that Claude Code can still renew stays `credential_expired`.
+        let renewable = format!(
+            r#"{{"claudeAiOauth":{{"accessToken":"SYNTHETIC_ACCESS_SECRET","refreshToken":"SYNTHETIC_REFRESH_SECRET","expiresAt":1000,"refreshTokenExpiresAt":{far}}}}}"#
+        );
+        let (error, ran) = claude_probe(&renewable).await;
+        assert_eq!(error.as_deref(), Some(credentials::CREDENTIAL_EXPIRED));
+        assert!(!ran);
+        // Unreadable, foreign and empty documents are not mistaken for a logout.
+        for document in [
+            "not json",
+            "{}",
+            r#"{"claudeAiOauth":{}}"#,
+            r#"{"other":true}"#,
+        ] {
+            let (error, ran) = claude_probe(document).await;
+            assert_eq!(
+                error.as_deref(),
+                Some(credentials::CREDENTIAL_UNAVAILABLE),
+                "{document}"
+            );
+            assert!(!ran);
+        }
+        // A valid-looking login with a future expiry reaches the collector.
+        let valid = format!(
+            r#"{{"claudeAiOauth":{{"accessToken":"SYNTHETIC_ACCESS_SECRET","refreshToken":"SYNTHETIC_REFRESH_SECRET","expiresAt":{far},"refreshTokenExpiresAt":{far},"subscriptionType":"max"}}}}"#
+        );
+        let (error, ran) = claude_probe(&valid).await;
+        assert_eq!(error.as_deref(), Some("external_probe_failed"));
+        assert!(ran);
+    }
+
+    /// A failure report is verified against the configuration and carries only an
+    /// allowlisted code; any other shape or text is refused.
+    #[test]
+    fn failure_reports_are_strict_and_allowlisted() {
+        let config = QuotaConfig::parse(fixture()).unwrap();
+        let report = |code: &str| failure_envelope("account-one", "openai", "provider-quota", code);
+        for code in PROBE_FAILURE_CODES {
+            let verified = verify_failure(&config, report(code)).unwrap();
+            assert_eq!(verified.code, *code);
+            assert_eq!(verified.source, "provider-quota");
+            assert_eq!(verified.account.as_str(), "account-one");
+        }
+        for code in [
+            "SYNTHETIC_SECRET_CANARY",
+            "",
+            "credential_logged_out\nx",
+            "unknown",
+        ] {
+            let error = verify_failure(&config, report(code)).err().unwrap();
+            assert!(!error.contains("SYNTHETIC_SECRET_CANARY"));
+        }
+        for field in ["account", "provider", "source"] {
+            let mut raw = report("credential_logged_out");
+            raw[field] = json!("SYNTHETIC_UNTRUSTED_INPUT");
+            let error = verify_failure(&config, raw).err().unwrap();
+            assert!(!error.contains("SYNTHETIC_UNTRUSTED_INPUT"));
+        }
+        let mut extra = report("credential_logged_out");
+        extra["failure"]["detail"] = json!("SYNTHETIC_SECRET_CANARY");
+        assert!(verify_failure(&config, extra).is_err());
+        let mut extra = report("credential_logged_out");
+        extra["observation"] = observation();
+        assert!(verify_failure(&config, extra).is_err());
+        let mut version = report("credential_logged_out");
+        version["version"] = json!(2);
+        assert_eq!(
+            verify_failure(&config, version).err().unwrap(),
+            "external_envelope_version"
+        );
+        let mut internal = QuotaConfig::parse(fixture()).unwrap();
+        internal.sources[0].execution = ExecutionMode::Service;
+        assert!(verify_failure(&internal, report("credential_logged_out")).is_err());
     }
 
     #[tokio::test]

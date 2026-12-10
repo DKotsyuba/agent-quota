@@ -9,6 +9,7 @@
 use crate::{
     config::{HarnessId, ProviderRanking, QuotaConfig},
     display,
+    forecast::RateEvidence,
     quota::{CreditBalance, ResetCreditSnapshot},
 };
 use serde::{Deserialize, Serialize};
@@ -68,6 +69,8 @@ struct Model {
     limiting_window: Option<Value>,
     remaining_percent: Option<f64>,
     burn_percent_per_hour: Option<f64>,
+    #[serde(flatten)]
+    rates: RateEvidence,
     reset_at: Option<f64>,
     risk: String,
     newest_observed_at: Option<f64>,
@@ -100,6 +103,8 @@ struct WindowForecast {
     known: bool,
     remaining_percent: Option<f64>,
     burn_percent_per_hour: Option<f64>,
+    #[serde(flatten)]
+    rates: RateEvidence,
 }
 
 /// One account's standing on one model lane, as in agent-run's `LaneVerdict`.
@@ -173,6 +178,8 @@ struct ModelView {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     additional_windows: Vec<WindowView>,
     burn_percent_per_hour: Option<f64>,
+    #[serde(flatten)]
+    rates: RateEvidence,
     /// Credit-adjusted model priority, including an exhausted plan with usable credits.
     ranking_priority: Option<f64>,
     /// Credits of the account that supplied the adjusted priority.
@@ -192,6 +199,8 @@ pub(crate) struct WindowView {
     valid_until: Option<f64>,
     pub last_remaining_percent: Option<f64>,
     pub burn_percent_per_hour: Option<f64>,
+    #[serde(flatten)]
+    pub rates: RateEvidence,
     #[serde(default)]
     pub model_specific: bool,
 }
@@ -352,6 +361,11 @@ pub(crate) fn windows(
                 valid_until: window.valid_until,
                 last_remaining_percent: window.last_remaining_percent,
                 burn_percent_per_hour: window.forecast.burn_percent_per_hour.filter(|_| known),
+                rates: if known {
+                    window.forecast.rates
+                } else {
+                    RateEvidence::default()
+                },
                 model_specific: window.lane.starts_with("model:"),
             }
         })
@@ -622,6 +636,7 @@ pub(crate) fn rank(
                 additional_windows,
                 burn_percent_per_hour: representative
                     .and_then(|(model, _)| model.burn_percent_per_hour),
+                rates: representative.map_or_else(RateEvidence::default, |(model, _)| model.rates),
                 ranking_priority: adjusted,
                 ranking_credits: ranking_credit,
                 credit_availability,

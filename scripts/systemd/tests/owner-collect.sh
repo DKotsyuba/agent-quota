@@ -92,6 +92,15 @@ run_as() {
             return 1
         fi
     else
+        local argument
+        for argument in "$@"; do
+            if [[ $argument == ingest-failure ]]; then
+                printf '%s\n' "$@" > "$fixture/failure-args"
+                printf '%s\n' reported >> "$fixture/failure-calls"
+                [[ ! -e $fixture/failure-fail ]]
+                return
+            fi
+        done
         printf '%s\n' invoked >> "$fixture/ingest-calls"
         cat > "$fixture/observation"
         [[ ! -e $fixture/ingest-fail ]]
@@ -113,11 +122,13 @@ done < "$fixture/probe-args"
 rm "$fixture/ingest-calls"
 # Only allowlisted fixed codes reach the journal; other diagnostics stay generic.
 for diagnostic in 'synthetic-private-diagnostic' 'quota probe: SYNTHETIC_SECRET_CANARY' \
-    'quota probe: credential_expired' 'quota probe: credential_refresh_failed' \
+    'quota probe: credential_expired' 'quota probe: credential_logged_out' \
+    'quota probe: credential_refresh_failed' \
     'quota probe: credential_refresh_limited' 'quota probe: credential_refresh_unsupported_host' \
     'quota probe: credential_refresh_unsupported_host (credential_refresh_policy_cache_unknown)' \
     'quota probe: credential_refresh_cleanup_unconfirmed'; do
     printf '%s\n' "$diagnostic" > "$fixture/probe-fail"
+    rm -f "$fixture/failure-args"
     if collect 2>"$fixture/error"; then
         printf '%s\n' 'late probe failure was accepted' >&2
         exit 1
@@ -125,11 +136,25 @@ for diagnostic in 'synthetic-private-diagnostic' 'quota probe: SYNTHETIC_SECRET_
     [[ ! -e $fixture/ingest-calls && ! -e $fixture/lock/probe-diagnostic ]]
     case $diagnostic in
         'quota probe: credential_'*)
-            expected="quota owner collection: probe failed: ${diagnostic#quota probe: }" ;;
-        *) expected='quota owner collection: probe failed' ;;
+            expected="quota owner collection: probe failed: ${diagnostic#quota probe: }"
+            # The fixed code, and only it, reaches the service as an ingest-failure call.
+            [[ $(/usr/bin/tail -n 1 "$fixture/failure-args") == "${diagnostic#quota probe: }" ]]
+            [[ $(/usr/bin/sed -n 1p "$fixture/failure-args") == PATH=/usr/bin:/bin ]]
+            /usr/bin/grep -qxF -- "$AQ_ACCOUNT" "$fixture/failure-args"
+            /usr/bin/grep -qxF -- "$AQ_PROVIDER" "$fixture/failure-args"
+            /usr/bin/grep -qxF -- "$AQ_SOURCE" "$fixture/failure-args" ;;
+        *)
+            expected='quota owner collection: probe failed'
+            [[ ! -e $fixture/failure-args ]] ;;
     esac
     [[ $(<"$fixture/error") == "$expected" ]]
 done
+# A refused or failed report never changes the probe's own failure.
+: > "$fixture/failure-fail"
+printf '%s\n' 'quota probe: credential_logged_out' > "$fixture/probe-fail"
+if collect 2>"$fixture/error"; then exit 1; fi
+[[ $(<"$fixture/error") == 'quota owner collection: probe failed: credential_logged_out' ]]
+rm "$fixture/failure-fail"
 
 : > "$fixture/noisy"
 printf '%s\n' 'quota probe: credential_refresh_cleanup_unconfirmed' > "$fixture/probe-fail"
@@ -142,6 +167,7 @@ if collect 2>"$fixture/error"; then exit 1; fi
 [[ $(<"$fixture/error") == 'quota owner collection: probe failed' ]]
 rm "$fixture/noisy"
 rm "$fixture/probe-fail"
+rm -f "$fixture/failure-args" "$fixture/failure-calls"
 
 mkfifo "$fixture/probe-ready" "$fixture/probe-release"
 : > "$fixture/interrupt"
