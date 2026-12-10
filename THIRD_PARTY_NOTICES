@@ -89,11 +89,11 @@ edit it by hand.
 - rustix 1.1.6 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT) [52] [4] [43] [21]
 - schemars 1.2.3 (MIT) [53]
 - schemars_derive 1.2.3 (MIT) [53]
-- serde 1.0.229 (MIT OR Apache-2.0) [20] [21]
-- serde_core 1.0.229 (MIT OR Apache-2.0) [20] [21]
-- serde_derive 1.0.229 (MIT OR Apache-2.0) [20] [21]
+- serde 1.0.230 (MIT OR Apache-2.0) [20] [21]
+- serde_core 1.0.230 (MIT OR Apache-2.0) [20] [21]
+- serde_derive 1.0.230 (MIT OR Apache-2.0) [20] [21]
 - serde_derive_internals 0.30.0 (MIT OR Apache-2.0) [20] [21]
-- serde_json 1.0.154 (MIT OR Apache-2.0) [20] [21]
+- serde_json 1.0.157 (MIT OR Apache-2.0) [20] [21]
 - serde_spanned 0.6.9 (MIT OR Apache-2.0) [2] [3]
 - sha2 0.10.9 (MIT OR Apache-2.0) [6] [54]
 - sha2 0.11.1 (MIT OR Apache-2.0) [6] [55]
@@ -1568,7 +1568,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-### [20] used by: dyn-clone 1.0.20, itoa 1.0.18, libc 0.2.191, pastey 0.2.3, proc-macro2 1.0.107, process-wrap 10.0.1, quote 1.0.47, ref-cast 1.0.27, ref-cast-impl 1.0.27, serde 1.0.229, serde_core 1.0.229, serde_derive 1.0.229, serde_derive_internals 0.30.0, serde_json 1.0.154, syn 2.0.119, syn 3.0.9, thiserror 2.0.21, thiserror-impl 2.0.21, unicode-ident 1.0.27, utf8parse 0.2.2
+### [20] used by: dyn-clone 1.0.20, itoa 1.0.18, libc 0.2.191, pastey 0.2.3, proc-macro2 1.0.107, process-wrap 10.0.1, quote 1.0.47, ref-cast 1.0.27, ref-cast-impl 1.0.27, serde 1.0.230, serde_core 1.0.230, serde_derive 1.0.230, serde_derive_internals 0.30.0, serde_json 1.0.157, syn 2.0.119, syn 3.0.9, thiserror 2.0.21, thiserror-impl 2.0.21, unicode-ident 1.0.27, utf8parse 0.2.2
 
                               Apache License
                         Version 2.0, January 2004
@@ -1747,7 +1747,7 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 
 END OF TERMS AND CONDITIONS
 
-### [21] used by: dyn-clone 1.0.20, fastrand 2.5.0, itoa 1.0.18, linux-raw-sys 0.12.1, once_cell 1.21.4, pastey 0.2.3, pin-project-lite 0.2.19, proc-macro2 1.0.107, process-wrap 10.0.1, quote 1.0.47, ref-cast 1.0.27, ref-cast-impl 1.0.27, rustix 1.1.6, serde 1.0.229, serde_core 1.0.229, serde_derive 1.0.229, serde_derive_internals 0.30.0, serde_json 1.0.154, syn 2.0.119, syn 3.0.9, thiserror 2.0.21, thiserror-impl 2.0.21, unicode-ident 1.0.27, zmij 1.0.23
+### [21] used by: dyn-clone 1.0.20, fastrand 2.5.0, itoa 1.0.18, linux-raw-sys 0.12.1, once_cell 1.21.4, pastey 0.2.3, pin-project-lite 0.2.19, proc-macro2 1.0.107, process-wrap 10.0.1, quote 1.0.47, ref-cast 1.0.27, ref-cast-impl 1.0.27, rustix 1.1.6, serde 1.0.230, serde_core 1.0.230, serde_derive 1.0.230, serde_derive_internals 0.30.0, serde_json 1.0.157, syn 2.0.119, syn 3.0.9, thiserror 2.0.21, thiserror-impl 2.0.21, unicode-ident 1.0.27, zmij 1.0.23
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
