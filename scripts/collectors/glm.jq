@@ -1,6 +1,12 @@
 include "common";
+# The coding-plan level the quota response names ("lite", "pro", "max"), as "GLM Coding Pro".
+def glm_identity($data):
+  ($data.level | identity_capitalized) as $level
+  | if $level == null then null else identity_build(null; null; "GLM Coding " + $level; "glm-zai-quota") end;
+
 # Convert GLM Coding Plan windows; monthly MCP allowances are not inference quota.
-(if .data != null then .data else . end).limits
+(if .data != null then .data else . end) as $data
+| $data.limits
 | if type != "array" then error("missing quota limits") else . end
 | [ .[] |
     if .type == "TIME_LIMIT" then empty
@@ -27,4 +33,4 @@ include "common";
       | {pool:"primary", window:$window, models:($ctx.models | keys), remaining_percent:(100-$used),
          reset_at:$reset, observed_at:$ctx.now}
     else error("unknown quota type") end
-  ] | envelope
+  ] | envelope | with_identity(glm_identity($data))

@@ -46,6 +46,12 @@ codex · 1.000 steady 5h 100% · reset 17:00 (~5h)
 opencode-go · 0.511 conserve monthly 3% · reset 23.12 12:00 (~3w)
 ```
 
+A provider whose credential-owner probe keeps failing says so instead of showing
+stale data, for example
+`claude · LOGGED OUT since 07:46 — run /login for account Claude Max (work)`; the
+source's optional `login_hint` and `title` supply that text (see
+[probe failures](docs/api.md#probe-failures)).
+
 An older service without the pace read gets a labeled legacy capacity block;
 an unusable pace result gets a one-line unavailable notice. The
 `UserPromptSubmit` context envelope defaults to 1899 characters and caps at 2500.

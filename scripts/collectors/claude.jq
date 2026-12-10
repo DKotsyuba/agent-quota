@@ -33,6 +33,25 @@ def claude_credits:
     | {known:true, available_count:((map(select(.usable_now).resets_left) | add // 0) | credit_count), credits:.}
   ) catch unknown_credits;
 
+# "Max 5x" from a rate-limit tier such as "default_claude_max_5x", else null.
+def claude_tier:
+  if type == "string" then ([capture("(?:^|_)max_(?<n>[0-9]{1,3})x(?:_|$)")] | first | if . == null then null else "Max \(.n)x" end)
+  else null end;
+
+# Human plan from the subscription type and tier: "Max 5x", "Team · Max 5x" or "Pro".
+def claude_plan($type; $tier):
+  ($type | identity_capitalized) as $subscription
+  | ($tier | claude_tier) as $limit
+  | if $limit == null then $subscription
+    elif $subscription == null or $subscription == "Max" then $limit
+    else "\($subscription) · \($limit)" end;
+
+# The shell passes only e-mail, organization name, subscription type and tier.
+def claude_identity:
+  ($ctx.claude_identity // {}) as $i
+  | if ($i | type) != "object" then null
+    else identity_build($i.email; $i.organization; claude_plan($i.subscription_type; $i.rate_limit_tier); "claude-config") end;
+
 # Only limits[] is authoritative here; parallel summary objects are not added twice.
 . as $response |
 .limits
@@ -49,4 +68,4 @@ def claude_credits:
     | ($entry.resets_at | reset) as $reset
     | select(($window.models | length) > 0)
     | $window + {remaining_percent:(100-$used), reset_at:$reset, observed_at:$ctx.now}
-  ] | envelope | .reset_credits = ($response | claude_credits)
+  ] | envelope | .reset_credits = ($response | claude_credits) | with_identity(claude_identity)

@@ -149,6 +149,7 @@ fn valid_verdict(state: &str, reason: Option<&str>) -> bool {
                 | "owner_binding_changed"
                 | "credential_unavailable"
                 | "credential_expired"
+                | "credential_logged_out"
                 | "credential_refresh_failed"
                 | "credential_refresh_limited"
                 | "credential_refresh_unsupported_host"
@@ -483,6 +484,7 @@ fn admit(home: &Path, account: &str, at: f64) -> Result<bool, &'static str> {
 fn credential_code(code: &str) -> &'static str {
     [
         credentials::CREDENTIAL_EXPIRED,
+        credentials::CREDENTIAL_LOGGED_OUT,
         credentials::CREDENTIAL_REFRESH_FAILED,
         credentials::CREDENTIAL_REFRESH_LIMITED,
         credentials::CREDENTIAL_REFRESH_UNSUPPORTED_HOST,

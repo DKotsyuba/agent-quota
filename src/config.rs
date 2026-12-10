@@ -18,7 +18,9 @@
 pub use crate::credentials::HarnessId;
 use crate::{
     collector::CollectorBinding,
-    credentials::{CREDENTIAL_EXPIRED, CREDENTIAL_UNAVAILABLE, CredentialRef},
+    credentials::{
+        CREDENTIAL_EXPIRED, CREDENTIAL_LOGGED_OUT, CREDENTIAL_UNAVAILABLE, CredentialRef,
+    },
     quota::{AccountId, MAX_OUTPUT_MODELS},
     redeem::RedeemBinding,
 };
@@ -164,6 +166,15 @@ pub struct SourceConfig {
     /// takes no part in capacity, pace capacity, the hook or priority targets.
     #[serde(default)]
     pub observe_only: bool,
+    /// Optional owner-set display name of the subscription behind this source, published
+    /// as `identity.title`; at most 128 bytes, printable and nonblank. Cosmetic only.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Optional owner-written instruction shown while this source's login has ended
+    /// (`credential_logged_out`), for example `run /login`; at most 128 bytes, printable
+    /// and nonblank. Without it the views say `log in again`. Cosmetic only.
+    #[serde(default)]
+    pub login_hint: Option<String>,
     /// Quota acquisition mode; omitted means executable collection.
     #[serde(default)]
     pub limits_source: LimitsSource,
@@ -289,6 +300,14 @@ impl QuotaConfig {
         let config: Self = toml::from_str(text).map_err(|_| "config_invalid".to_owned())?;
         config.validate()?;
         Ok(config)
+    }
+
+    /// The first owner-set `title` among the sources of a configured account.
+    pub fn account_title(&self, account: &AccountId) -> Option<&str> {
+        self.sources
+            .iter()
+            .filter(|source| &source.account == account)
+            .find_map(|source| source.title.as_deref())
     }
 
     /// Whether every source of a configured account is `observe_only`, so agents
@@ -444,6 +463,22 @@ impl SourceConfig {
         if !positive_finite(self.priority_multiplier) {
             return Err("source_ranking_invalid".into());
         }
+        if self.login_hint.as_deref().is_some_and(|hint| {
+            hint.is_empty()
+                || hint.len() > 128
+                || hint.trim() != hint
+                || hint.chars().any(char::is_control)
+        }) {
+            return Err("source_login_hint_invalid".into());
+        }
+        if self.title.as_deref().is_some_and(|title| {
+            title.is_empty()
+                || title.len() > 128
+                || title.trim() != title
+                || title.chars().any(char::is_control)
+        }) {
+            return Err("source_title_invalid".into());
+        }
         if self.limits_source == LimitsSource::None && self.execution == ExecutionMode::External {
             return Err("none_external_forbidden".into());
         }
@@ -512,7 +547,8 @@ impl SourceConfig {
     /// Builds version-1 private collector stdin; never log, persist or return this value to users.
     /// Native Codex passes a home directory; all other supported stores pass only their token.
     /// Refuses unobserved sources before any credential lookup. Credential failures return
-    /// `credential_unavailable`, or `credential_expired` for an expired Claude OAuth token.
+    /// `credential_unavailable`, `credential_expired` for an expired Claude OAuth token, or
+    /// `credential_logged_out` for a Claude login the provider ended.
     pub fn context(&self, at: f64) -> Result<Value, &'static str> {
         if !at.is_finite() || at < 0.0 {
             return Err("collector_input_invalid");
@@ -530,7 +566,7 @@ impl SourceConfig {
                 at,
             )
             .map_err(|code| {
-                if code == CREDENTIAL_EXPIRED {
+                if code == CREDENTIAL_EXPIRED || code == CREDENTIAL_LOGGED_OUT {
                     code
                 } else {
                     CREDENTIAL_UNAVAILABLE
@@ -679,6 +715,56 @@ source = "provider-quota"
             .unwrap_err(),
             "config_invalid"
         );
+    }
+
+    /// An owner title is optional, bounded, printable, and the first one of an account wins.
+    #[test]
+    fn title_is_optional_bounded_and_resolved_per_account() {
+        let default = QuotaConfig::parse(fixture()).unwrap();
+        assert_eq!(default.account_title(&default.sources[0].account), None);
+        let titled = |title: &str| {
+            QuotaConfig::parse(
+                &fixture().replace("[[sources]]", &format!("[[sources]]\ntitle = {title}")),
+            )
+        };
+        let config = titled("\"GLM Coding Pro\"").unwrap();
+        assert_eq!(
+            config.account_title(&config.sources[0].account),
+            Some("GLM Coding Pro")
+        );
+        for bad in [
+            "\"\"".to_owned(),
+            "\" padded\"".to_owned(),
+            "\"line\\nbreak\"".to_owned(),
+            format!("\"{}\"", "x".repeat(129)),
+            "1".to_owned(),
+        ] {
+            assert!(titled(&bad).is_err(), "{bad}");
+        }
+    }
+
+    /// A login hint is optional, bounded and printable; it does not change the collection plan.
+    #[test]
+    fn login_hint_is_optional_bounded_and_printable() {
+        let default = QuotaConfig::parse(fixture()).unwrap();
+        assert_eq!(default.sources[0].login_hint, None);
+        let hinted = |hint: &str| {
+            QuotaConfig::parse(
+                &fixture().replace("[[sources]]", &format!("[[sources]]\nlogin_hint = {hint}")),
+            )
+        };
+        let config = hinted("\"run /login\"").unwrap();
+        assert_eq!(config.sources[0].login_hint.as_deref(), Some("run /login"));
+        assert_eq!(config.plan().unwrap().len(), default.plan().unwrap().len());
+        for bad in [
+            "\"\"".to_owned(),
+            "\" padded\"".to_owned(),
+            "\"line\\nbreak\"".to_owned(),
+            format!("\"{}\"", "x".repeat(129)),
+            "1".to_owned(),
+        ] {
+            assert!(hinted(&bad).is_err(), "{bad}");
+        }
     }
 
     /// `observe_only` defaults to off, parses, and leaves the collection plan intact.
@@ -905,11 +991,11 @@ source = "provider-quota"
         source.auth_family = "anthropic".into();
         source.harness.id = HarnessId::ClaudeCode;
         source.credential = "native:claude-code".parse().unwrap();
-        source.native_directory = Some(selected);
+        source.native_directory = Some(selected.clone());
         let native = source.context(1234.0).unwrap();
         assert_eq!(
             native["auth"],
-            json!({"kind":"token", "token":"SYNTHETIC_CLAUDE_CANARY"})
+            json!({"kind":"token", "token":"SYNTHETIC_CLAUDE_CANARY", "directory":selected})
         );
         assert_eq!(native["account"]["auth_family"], "anthropic");
         assert_eq!(native["harness"]["id"], "claude-code");

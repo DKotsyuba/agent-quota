@@ -49,3 +49,36 @@ def credit_scope:
   end;
 
 def unknown_credits: {known:false, available_count:null, credits:[]};
+
+# Non-secret account identity. Each text is trimmed, printable and bounded, else unknown.
+def identity_text($max):
+  if type == "string" then
+    gsub("^\\s+|\\s+$"; "")
+    | if length > 0 and utf8bytelength <= $max and (test("[\\p{Cc}]") | not) then . else null end
+  else null end;
+def identity_email:
+  identity_text(254) | if . != null and test("^[^@\\s]+@[^@\\s]+$") then . else null end;
+
+# Capitalize a provider slug for display: "max" -> "Max".
+def identity_capitalized:
+  if type == "string" and test("^[A-Za-z][A-Za-z0-9_-]{0,31}$")
+  then (.[0:1] | ascii_upcase) + (.[1:] | ascii_downcase) else null end;
+
+# Build the identity object, or null when no e-mail, organization or plan is known.
+# `source` alone is never an identity.
+def identity_build($email; $organization; $plan; $source):
+  {email:($email | identity_email), organization:($organization | identity_text(128)),
+   plan:($plan | identity_text(128))}
+  | with_entries(select(.value != null))
+  | if length == 0 then null else . + {source:$source} end;
+
+# Add an identity only when one is known, so an unknown identity keeps the last observation.
+def with_identity($identity):
+  if $identity == null then . else .identity = $identity end;
+
+# Decode the claims object of a JWT without validating it; the token is never emitted.
+def jwt_claims:
+  split(".")
+  | if length == 3 then .[1] else error("invalid token") end
+  | gsub("-"; "+") | gsub("_"; "/") | @base64d | fromjson
+  | if type == "object" then . else error("invalid claims") end;

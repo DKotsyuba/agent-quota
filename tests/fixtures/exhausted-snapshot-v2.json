@@ -24,6 +24,8 @@
         "state_validity":{"kind":"until","at":20000.0},
         "quota_score":null, "limiting_window":{"pool":"acct-test::primary","source":"fixture-source","window":"five_hour"},
         "remaining_percent":0.0, "burn_percent_per_hour":288000.0, "reset_at":20000.0, "risk":"high",
+        "rate_basis":"cycle", "rate_cycle":{"percent_per_hour":288000.0,"span_seconds":1.0},
+        "rate_recent":{"percent_per_hour":288000.0,"span_seconds":1.0},
         "evidence":"fresh", "newest_observed_at":10001.0, "exhausted_until":20000.0, "pools":["acct-test::primary"]
       }],
       "windows":[{
@@ -34,6 +36,8 @@
           "key":{"runtime":"acct-test","lane":"primary","window":"five_hour","target":null,"source":"fixture-source"},
           "known":true, "remaining_percent":0.0, "reset_at":20000.0, "observed_at":10001.0,
           "warmup":false, "burn_percent_per_hour":288000.0, "sustainable_percent_per_hour":0.0,
+          "rate_basis":"cycle", "rate_cycle":{"percent_per_hour":288000.0,"span_seconds":1.0},
+          "rate_recent":{"percent_per_hour":288000.0,"span_seconds":1.0},
           "risk":"high", "burn_span_seconds":1.0
         },
         "evaluation":{

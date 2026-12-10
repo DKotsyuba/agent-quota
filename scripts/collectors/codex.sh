@@ -6,7 +6,17 @@ directory=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 context=$(cat)
 binary=$(printf '%s' "$context" | jq -er 'select(.version == 1) | .harness.command | select(type == "string" and startswith("/") and ((explode | index(0)) == null))')
 login=$(printf '%s' "$context" | jq -er '.auth | select(.kind == "native_login") | .directory | select(type == "string" and startswith("/") and ((explode | index(0)) == null))')
-metadata=$(printf '%s' "$context" | jq -ec '{models,now}')
+# Decode only e-mail, plan type and default organization name from the ID token claims; the
+# token and every other claim stay in the pipe. Any failure leaves the identity unknown.
+claims=$(head -c 1048576 -- "$login/auth.json" 2>/dev/null |
+  jq -r '.tokens.id_token // empty | select(type == "string")' 2>/dev/null |
+  jq -Rc -L "$directory" 'include "common"; jwt_claims
+    | (.["https://api.openai.com/auth"] // {}) as $auth
+    | {email:(.email // .["https://api.openai.com/profile"].email),
+       plan_type:$auth.chatgpt_plan_type,
+       organization:([$auth.organizations[]? | select(.is_default == true) | .title] | first)}
+    | with_entries(select(.value | type == "string"))' 2>/dev/null) || claims=
+metadata=$(printf '%s' "$context" | jq -ec --argjson claims "${claims:-null}" '{models,now,identity_claims:$claims}')
 umask 077
 temporary=$(mktemp -d "${TMPDIR:-/tmp}/agent-run-quota.XXXXXXXX")
 server_pid=

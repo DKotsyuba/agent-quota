@@ -6,8 +6,17 @@ use. A missing or invalid config prevents initial startup; an invalid later
 revision does not replace the last valid settings and the affected polling
 round is skipped. Configuration is re-read at each collection round.
 
-`interval_seconds` defaults to 300 and `sample_retention` to 1000. Each
-`[[sources]]` entry binds a global `account`, a provider alias, an `auth_family`,
+`interval_seconds` defaults to 300 and `sample_retention` to 1000.
+`sample_retention` budgets the global newest rows. For each physical window
+(account, lane, source, and window) with a future reset, storage also keeps its
+latest row and the first usable sample in each UTC hour of the current cycle.
+Samples more than 31 days before reset use UTC day buckets. Sparse history
+extends at most 374 days before reset, covering the longest supported provider
+period and its reset tolerance. Active exhaustion latches retain their latest
+membership row independently of both budgets. Existing databases retain their
+schema and build sparse coverage from available and newly collected samples.
+
+Each `[[sources]]` entry binds a global `account`, a provider alias, an `auth_family`,
 a credential reference, a harness, a model list and, for `limits_source = "exec"`,
 an external collector. A source with `limits_source = "none"` has no collector;
 its configured models remain visible with unknown quota. `execution = "service"`
@@ -128,6 +137,53 @@ them with the paths of the `agent-claude` account, and prepare one
 `/etc/agent-quota/probes/<instance>.env` launcher instance for this source as
 described in [owner collection](linux-owner-collection.md). The service does not
 read that user's credential store.
+
+## Account identity
+
+`title = "GLM Coding Pro"` on a `[[sources]]` entry (optional; at most 128 UTF-8
+bytes, printable, no leading or trailing space) is a display name the owner sets
+for the subscription behind that source. Quota publishes it as `identity.title`
+beside the e-mail, organization and plan its collectors observe (see
+[the API](api.md#account-identity)), so an account without an e-mail, such as a
+GLM or OpenCode Go key, still gets a clear name. If several sources share an
+account, the first title in declaration order is used. It is cosmetic: changing it
+does not affect collection, ranking or priority.
+
+```toml
+[[sources]]
+account = "acct-glm"
+title = "GLM Coding Pro"
+```
+
+The shipped Claude collector now also reads the login directory it already holds
+a token from (the `directory` Quota adds to the Claude collector's private
+context): only `oauthAccount.emailAddress` and `organizationName` of
+`.claude.json`, and `subscriptionType` and `rateLimitTier` of `.credentials.json`.
+The Codex collector decodes only the e-mail, plan and default organization claims
+of the `id_token` in its `auth.json`. Both run as the credential owner and make no
+extra network call. A file that is missing, unreadable or malformed just leaves
+the identity unknown. A custom collector that wants an identity can emit it as
+documented in the API.
+
+## Login hint
+
+`login_hint = "run /login"` on a `[[sources]]` entry (optional; at most 128 UTF-8
+bytes, printable, no leading or trailing space) is the instruction the hook and
+`status` show while the login behind that source has ended (`credential_logged_out`,
+see [probe failures](api.md#probe-failures)). Without it the hook says
+`log in again`. Put the exact command or step for that account, for example the
+`/login` of the right Claude profile:
+
+```toml
+[[sources]]
+account = "acct-claude"
+title = "Claude Max (work)"
+login_hint = "run /login"
+```
+
+The hook then reads `claude · LOGGED OUT since 07:46 — run /login for account
+Claude Max (work)`. The text is cosmetic: it does not affect collection or ranking.
+Changing it changes the configuration revision like any edit.
 
 ## Owner priority
 

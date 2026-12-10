@@ -1,5 +1,10 @@
 //! Pure quota forecasts and conservative window scoring.
+use crate::pace;
 use serde::{Deserialize, Serialize};
+
+/// Minimum evidence span required to use a burn rate for decisions.
+pub(crate) const MIN_PROJECTION_SPAN_SECONDS: f64 = 3600.0;
+const RECENT_SECONDS: f64 = 24.0 * 3600.0;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,6 +38,60 @@ pub(crate) struct Forecast {
     pub sustainable_percent_per_hour: Option<f64>,
     pub risk: String,
     pub burn_span_seconds: Option<f64>,
+    #[serde(flatten)]
+    pub rates: RateEvidence,
+}
+
+/// One measured rate in percentage points per hour and its elapsed seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Rate {
+    pub percent_per_hour: f64,
+    pub span_seconds: f64,
+}
+
+/// Which measurement supplied the existing burn rate fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RateBasis {
+    Cycle,
+}
+
+/// Optional rate diagnostics shared by dashboard projections.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct RateEvidence {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_recent: Option<Rate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_cycle: Option<Rate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_basis: Option<RateBasis>,
+}
+
+/// Measures an endpoint-to-endpoint rate, preserving the legacy signed span.
+fn measure(latest: &Sample, oldest: Option<&Sample>) -> (Option<f64>, Option<f64>) {
+    let Some((start, end, before, after)) = oldest.and_then(|sample| {
+        Some((
+            sample.observed_at?,
+            latest.observed_at?,
+            sample.remaining_percent?,
+            latest.remaining_percent?,
+        ))
+    }) else {
+        return (None, None);
+    };
+    let span = end - start;
+    let rate = (span > 0.0).then(|| (before - after).max(0.0) / (span / 3600.0));
+    (rate, Some(span))
+}
+
+/// Exposes only rate measurements that have finite wire values.
+fn rate_evidence(rate: Option<f64>, span: Option<f64>) -> Option<Rate> {
+    let percent_per_hour = rate.filter(|value| value.is_finite())?;
+    let span_seconds = span.filter(|value| value.is_finite())?;
+    Some(Rate {
+        percent_per_hour,
+        span_seconds,
+    })
 }
 /// Returns whether observations belong to the same reset cycle.
 pub(crate) fn same_cycle(sample: &Sample, latest: &Sample) -> bool {
@@ -56,8 +115,9 @@ fn forecast_fresh(s: &Sample, at: f64) -> bool {
 ///
 /// The newest sample is the sole freshness gate; older samples from its reset
 /// cycle remain usable as burn evidence even when their own validity has
-/// expired. Missing observation and validity bounds are treated as absent
-/// bounds, matching the Python forecast contract.
+/// expired. All decisions use the oldest same-cycle measurement to avoid
+/// extrapolating a short burst over a long cycle. The last 24 hours of a
+/// day-or-longer window provide a separate diagnostic rate.
 pub(crate) fn forecast(key: &Key, samples: &[Sample], at: f64) -> Forecast {
     let unknown = Forecast {
         key: key.clone(),
@@ -70,6 +130,7 @@ pub(crate) fn forecast(key: &Key, samples: &[Sample], at: f64) -> Forecast {
         sustainable_percent_per_hour: None,
         risk: "unknown".into(),
         burn_span_seconds: None,
+        rates: RateEvidence::default(),
     };
     let Some(latest) = samples
         .first()
@@ -78,22 +139,23 @@ pub(crate) fn forecast(key: &Key, samples: &[Sample], at: f64) -> Forecast {
         return unknown;
     };
     let remaining = latest.remaining_percent.unwrap_or(0.0);
-    let mut span = None;
-    let mut burn = None;
-    let matching: Vec<_> = samples.iter().filter(|s| same_cycle(s, latest)).collect();
-    if matching.len() >= 2
-        && let Some(oldest) = matching.last()
-        && let (Some(a), Some(b), Some(old)) = (
-            latest.observed_at,
-            oldest.observed_at,
-            oldest.remaining_percent,
-        )
-    {
-        span = Some(a - b);
-        if a > b {
-            burn = Some((old - remaining).max(0.0) / ((a - b) / 3600.0));
-        }
-    }
+    let matching = samples.iter().skip(1).filter(|s| same_cycle(s, latest));
+    let (burn, span) = measure(latest, matching.clone().next_back());
+    let rate_cycle = rate_evidence(burn, span);
+    let rate_recent = if pace::period(&key.window).is_some_and(|p| p.seconds >= RECENT_SECONDS) {
+        let oldest_recent = latest.observed_at.and_then(|observed| {
+            matching.rev().find(|sample| {
+                sample.remaining_percent.is_some()
+                    && sample.observed_at.is_some_and(|earlier| {
+                        earlier >= observed - RECENT_SECONDS && earlier < observed
+                    })
+            })
+        });
+        let (rate, span) = measure(latest, oldest_recent);
+        rate_evidence(rate, span)
+    } else {
+        rate_cycle
+    };
     let sustainable = latest
         .reset_at
         .filter(|r| *r > at)
@@ -102,7 +164,7 @@ pub(crate) fn forecast(key: &Key, samples: &[Sample], at: f64) -> Forecast {
         "high"
     } else if remaining <= 30.0 {
         "medium"
-    } else if span.is_some_and(|s| s >= 3600.0) {
+    } else if span.is_some_and(|s| s >= MIN_PROJECTION_SPAN_SECONDS) {
         match (burn, sustainable) {
             (Some(b), Some(s)) if b > s * 1.5 => "high",
             (Some(b), Some(s)) if b > s => "medium",
@@ -122,6 +184,11 @@ pub(crate) fn forecast(key: &Key, samples: &[Sample], at: f64) -> Forecast {
         sustainable_percent_per_hour: sustainable,
         risk: risk.into(),
         burn_span_seconds: span,
+        rates: RateEvidence {
+            rate_recent,
+            rate_cycle,
+            rate_basis: rate_cycle.map(|_| RateBasis::Cycle),
+        },
     }
 }
 /// Scoring evidence for one exact governing quota window.
@@ -175,7 +242,7 @@ pub(crate) fn window_explanation(forecast: &Forecast, now: f64) -> Option<Window
         return None;
     }
     let (projected, slack, marker) = match (burn, span, reset) {
-        (Some(b), Some(s), Some(r)) if s >= 3600.0 => {
+        (Some(b), Some(s), Some(r)) if s >= MIN_PROJECTION_SPAN_SECONDS => {
             let projected = remaining - b * ((r - now) / 3600.0);
             (
                 Some(projected),

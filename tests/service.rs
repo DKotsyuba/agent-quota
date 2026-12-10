@@ -647,6 +647,233 @@ source = "fixture-source"
     stop(&mut child).await;
 }
 
+/// An ended Claude login is found by the real probe, reported by the real launcher function
+/// under a service-user handoff, and shown by status, snapshots and the hook; a restored login
+/// clears it. Only fake credentials are used and none of them is ever printed.
+#[tokio::test]
+async fn logged_out_claude_login_is_reported_end_to_end() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let home = root.path().join("home");
+    let worker_home = root.path().join("worker-home");
+    let login = root.path().join("claude-config");
+    std::fs::create_dir(&login).unwrap();
+    let credentials = login.join(".credentials.json");
+    let config = root.path().join("config.toml");
+    let socket = root.path().join("quota.sock");
+    let script = root.path().join("probe.sh");
+    let write_login = |document: &str| {
+        std::fs::write(&credentials, document).unwrap();
+        std::fs::set_permissions(&credentials, std::fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    // The incident's file: both tokens emptied, the login ended by time limit.
+    write_login(
+        r#"{"claudeAiOauth":{"accessToken":"","refreshToken":"","expiresAt":1000,"refreshTokenExpiresAt":2000,"loginEnded":"time_limit","subscriptionType":"max"}}"#,
+    );
+    write_script(
+        &script,
+        r#"#!/bin/sh
+cat >/dev/null
+observed=$(date +%s)
+printf '{"version":1,"windows":[{"pool":"primary","window":"five_hour","models":["opus"],"remaining_percent":73,"observed_at":%s,"valid_until":4000000000,"reset_at":4000000000}]}' "$observed"
+"#,
+    );
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+interval_seconds = 300
+[[sources]]
+account = "claude-fixture"
+provider = "claude"
+auth_family = "anthropic"
+credential = "native:claude-code"
+native_directory = "{}"
+execution = "external"
+title = "Claude Max (fixture)"
+login_hint = "run /login"
+models = [{{ id = "opus" }}]
+[sources.harness]
+id = "claude-code"
+binary = "/bin/true"
+[sources.collector]
+command = "/bin/sh"
+args = ["{}"]
+source = "claude-oauth-usage"
+"#,
+            login.display(),
+            script.display()
+        ),
+    )
+    .unwrap();
+    let mut child = start(&home, &config, &socket);
+    wait_for(&socket, "status", |value| {
+        value["result"]["last_collection"]["sources"][0]["status"] == "external"
+    })
+    .await;
+    let wrapper =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/systemd/agent-quota-owner-collect.sh");
+    let collect = || {
+        let mut command = Command::new("/bin/bash");
+        command
+            .arg("-c")
+            .arg(
+                r#"source "$1"; lock_directory="$2"; run_as() { shift; /usr/bin/env -i "$@"; }; collect"#,
+            )
+            .arg("fixture")
+            .arg(&wrapper)
+            .arg(root.path())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", root.path())
+            .env("TMPDIR", root.path())
+            .env("TMP", root.path())
+            .env("TEMP", root.path())
+            .env("AQ_BINARY", binary())
+            .env("AQ_CONFIG", &config)
+            .env("AQ_SOCKET", &socket)
+            .env("AQ_SERVICE_USER", "fixture")
+            .env("AQ_SERVICE_TMP", root.path())
+            .env("AQ_PROBE_USER", "fixture")
+            .env("AQ_PROBE_OS_HOME", root.path())
+            .env("AQ_PROBE_PRIVATE_HOME", &worker_home)
+            .env("AQ_PROBE_TMP", root.path())
+            .env("AQ_PROBE_PATH", "/usr/bin:/bin")
+            .env("AQ_ACCOUNT", "claude-fixture")
+            .env("AQ_PROVIDER", "claude")
+            .env("AQ_SOURCE", "claude-oauth-usage")
+            .kill_on_drop(true);
+        async move {
+            tokio::time::timeout(Duration::from_secs(15), command.output())
+                .await
+                .expect("wrapper deadline")
+                .unwrap()
+        }
+    };
+    let hook = |input: &'static [u8]| {
+        let state = root.path().to_owned();
+        let socket = socket.clone();
+        async move {
+            let mut child = Command::new(binary())
+                .args(["hook", "context", "--host", "claude", "--socket"])
+                .arg(socket)
+                .env("XDG_STATE_HOME", state)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(input).await.unwrap();
+            let output = child.wait_with_output().await.unwrap();
+            assert!(output.status.success() && output.stderr.is_empty());
+            String::from_utf8(output.stdout).unwrap()
+        }
+    };
+
+    let failed = collect().await;
+    assert!(!failed.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&failed.stderr).trim(),
+        "quota owner collection: probe failed: credential_logged_out"
+    );
+    let status_cli = Command::new(binary())
+        .arg("service-status")
+        .arg("--socket")
+        .arg(&socket)
+        .output()
+        .await
+        .unwrap();
+    assert!(status_cli.status.success());
+    let status: Value = serde_json::from_slice(&status_cli.stdout).unwrap();
+    let failures = status["probe_failures"].as_array().unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0]["account"], "claude-fixture");
+    assert_eq!(failures[0]["provider"], "claude");
+    assert_eq!(failures[0]["source"], "claude-oauth-usage");
+    assert_eq!(failures[0]["code"], "credential_logged_out");
+    assert_eq!(failures[0]["login_hint"], "run /login");
+    assert!(failures[0]["since"].as_f64().unwrap() > 1_700_000_000.0);
+    let since = failures[0]["since"].as_f64().unwrap();
+    // A repeated failed run keeps the original start.
+    assert!(!collect().await.status.success());
+    let again = request(&socket, "status").await;
+    assert_eq!(again["result"]["probe_failures"][0]["since"], since);
+
+    for method in ["snapshot", "pace_snapshot"] {
+        let read = request(&socket, method).await;
+        let account = &read["result"]["accounts"][0];
+        assert_eq!(
+            account["probe_failures"][0]["code"], "credential_logged_out",
+            "{method}"
+        );
+        assert_eq!(
+            account["probe_failures"][0]["login_hint"], "run /login",
+            "{method}"
+        );
+        assert_eq!(
+            account["identity"]["title"], "Claude Max (fixture)",
+            "{method}"
+        );
+    }
+    let pace = request(&socket, "pace_capacity").await;
+    assert_eq!(
+        pace["result"]["providers"][0]["probe_failures"][0]["account_title"],
+        "Claude Max (fixture)"
+    );
+    let line = hook(br#"{"session_id":"one","hook_event_name":"UserPromptSubmit"}"#).await;
+    let envelope: Value = serde_json::from_str(&line).unwrap();
+    let context = envelope["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    let claude = context
+        .lines()
+        .find(|line| line.starts_with("claude"))
+        .unwrap();
+    assert!(
+        claude.starts_with("claude · LOGGED OUT since ")
+            && claude.ends_with(" — run /login for account Claude Max (fixture)"),
+        "{context}"
+    );
+    assert!(
+        !claude.contains("unknown") && !claude.contains("stale"),
+        "{context}"
+    );
+
+    // Restoring a valid-looking login lets the next probe collect and clears the failure.
+    write_login(
+        r#"{"claudeAiOauth":{"accessToken":"SYNTHETIC_ACCESS_SECRET","refreshToken":"SYNTHETIC_REFRESH_SECRET","expiresAt":4000000000000,"refreshTokenExpiresAt":4000000000000,"subscriptionType":"max"}}"#,
+    );
+    let recovered = collect().await;
+    assert!(
+        recovered.status.success(),
+        "{}",
+        String::from_utf8_lossy(&recovered.stderr)
+    );
+    for output in [
+        &failed.stdout,
+        &failed.stderr,
+        &recovered.stdout,
+        &recovered.stderr,
+        &status_cli.stdout,
+    ] {
+        let text = String::from_utf8_lossy(output);
+        assert!(
+            !text.contains("SYNTHETIC_ACCESS_SECRET") && !text.contains("SYNTHETIC_REFRESH_SECRET")
+        );
+    }
+    let status = request(&socket, "status").await;
+    assert_eq!(status["result"]["probe_failures"], json!([]));
+    let read = request(&socket, "pace_capacity").await;
+    assert!(
+        read["result"]["providers"][0]
+            .get("probe_failures")
+            .is_none()
+    );
+    assert!(!read.to_string().contains("LOGGED OUT"));
+    stop(&mut child).await;
+}
+
 /// Without a reachable service the hook prints nothing and still exits successfully.
 #[tokio::test]
 async fn hook_context_is_silent_without_service() {

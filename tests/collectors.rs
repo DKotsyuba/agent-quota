@@ -580,3 +580,252 @@ async fn codex_rate_limit_credits_cover_all_windows() {
     assert!(ok);
     assert_eq!(result["reset_credits"]["credits"][0]["scope"], "all");
 }
+
+/// Runs a shipped collector script with synthetic context and returns its stdout JSON.
+async fn run_script(
+    assets: &std::path::Path,
+    name: &str,
+    arguments: &[&str],
+    context: &Value,
+) -> Value {
+    let mut child = tokio::process::Command::new("/bin/bash")
+        .arg(assets.join(format!("assets/collectors/{name}.sh")))
+        .args(arguments)
+        .env("TMPDIR", assets)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(context.to_string().as_bytes())
+        .await
+        .unwrap();
+    let output = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(output.status.success(), "{name} collector failed");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+/// Writes a private regular file, creating its parent directory.
+fn private_file(path: &std::path::Path, content: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, content).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// Claude identity facts come only from the login files, in both `.claude.json` layouts.
+#[tokio::test]
+async fn claude_collector_reads_only_nonsecret_identity_fields() {
+    let assets = exported_assets();
+    let credentials = r#"{"claudeAiOauth":{"accessToken":"synthetic-fixture-token","refreshToken":"synthetic-refresh-canary","subscriptionType":"team","rateLimitTier":"default_claude_max_5x"}}"#;
+    let account = r#"{"oauthAccount":{"emailAddress":"fake@example.test","organizationName":"Fake Org","accountUuid":"synthetic-account-uuid","organizationUuid":"synthetic-org-uuid"},"userID":"synthetic-user-canary"}"#;
+    // A named account keeps `.claude.json` in its config directory; a default login keeps
+    // it beside `~/.claude`.
+    for (login, config) in [
+        ("named/claude-config", "named/claude-config/.claude.json"),
+        ("home/.claude", "home/.claude.json"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join(login);
+        private_file(&directory.join(".credentials.json"), credentials);
+        private_file(&root.path().join(config), account);
+        let (url, server) = endpoint(r#"{"limits":[{"kind":"session","percent":25}]}"#);
+        let context = json!({"version":1,"auth":{"kind":"token","token":"synthetic-fixture-token",
+            "directory":directory},"models":{"sonnet":{"id":"sonnet","native_model":"sonnet"}},"now":1000});
+        let result = run_script(assets.path(), "claude", &[&url], &context).await;
+        server.join().unwrap();
+        assert_eq!(
+            result["identity"],
+            json!({"email":"fake@example.test","organization":"Fake Org",
+                "plan":"Team · Max 5x","source":"claude-config"})
+        );
+        let text = result.to_string();
+        for secret in [
+            "synthetic-fixture-token",
+            "synthetic-refresh-canary",
+            "uuid",
+            "canary",
+        ] {
+            assert!(!text.contains(secret), "{secret}");
+        }
+    }
+    // Without readable login files the observation has no identity key at all.
+    let (url, server) = endpoint(r#"{"limits":[{"kind":"session","percent":25}]}"#);
+    let context = json!({"version":1,"auth":{"kind":"token","token":"synthetic-fixture-token",
+        "directory":assets.path().join("absent")},
+        "models":{"sonnet":{"id":"sonnet","native_model":"sonnet"}},"now":1000});
+    let result = run_script(assets.path(), "claude", &[&url], &context).await;
+    server.join().unwrap();
+    assert!(result.get("identity").is_none());
+}
+
+/// Claude tiers map to human plan names; unknown or malformed values yield no identity.
+#[tokio::test]
+async fn claude_plan_names_follow_subscription_and_tier() {
+    let assets = exported_assets();
+    let directory = assets.path().join("assets/collectors");
+    for (identity, expected) in [
+        (
+            json!({"subscription_type":"max","rate_limit_tier":"default_claude_max_20x"}),
+            json!({"plan":"Max 20x","source":"claude-config"}),
+        ),
+        (
+            json!({"subscription_type":"team","rate_limit_tier":"default_claude_max_5x"}),
+            json!({"plan":"Team · Max 5x","source":"claude-config"}),
+        ),
+        (
+            json!({"subscription_type":"pro","rate_limit_tier":"default_claude_pro"}),
+            json!({"plan":"Pro","source":"claude-config"}),
+        ),
+        (
+            json!({"email":"fake@example.test"}),
+            json!({"email":"fake@example.test","source":"claude-config"}),
+        ),
+        (
+            json!({"email":"not-an-address","organization":"  ","subscription_type":"x y"}),
+            Value::Null,
+        ),
+        (json!({}), Value::Null),
+    ] {
+        let body = r#"{"limits":[{"kind":"session","percent":25}]}"#;
+        let mut child = tokio::process::Command::new("jq")
+            .args(["-c", "-e", "-L"])
+            .arg(&directory)
+            .args(["--argjson", "ctx"])
+            .arg(json!({"models":{"sonnet":{}},"now":1000,"claude_identity":identity}).to_string())
+            .arg("-f")
+            .arg(directory.join("claude.jq"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(body.as_bytes())
+            .await
+            .unwrap();
+        let output = child.wait_with_output().await.unwrap();
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            result.get("identity").cloned().unwrap_or(Value::Null),
+            expected,
+            "{identity}"
+        );
+    }
+}
+
+/// Codex plan and e-mail come from the response and the ID token claims, never the token.
+#[tokio::test]
+async fn codex_collector_decodes_only_identity_claims() {
+    let assets = exported_assets();
+    let root = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let login = root.path().join("login");
+    let claims = json!({"email":"fake@example.test","sub":"synthetic-subject-canary",
+        "https://api.openai.com/auth":{"chatgpt_plan_type":"pro","chatgpt_account_id":"synthetic-account-uuid",
+            "organizations":[{"id":"synthetic-org-uuid","is_default":false,"title":"Other"},
+                             {"id":"synthetic-org-uuid-2","is_default":true,"title":"Fake Org"}]}});
+    // Unpadded base64url, as in a real JWT.
+    let encoded = {
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("base64")
+            .arg("-w0")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(
+            &mut child.stdin.take().unwrap(),
+            claims.to_string().as_bytes(),
+        )
+        .unwrap();
+        String::from_utf8(child.wait_with_output().unwrap().stdout)
+            .unwrap()
+            .trim_end_matches('=')
+            .replace('+', "-")
+            .replace('/', "_")
+    };
+    private_file(
+        &login.join("auth.json"),
+        &json!({"tokens":{"id_token":format!("eyJhbGciOiJub25lIn0.{encoded}.synthetic-signature"),
+            "access_token":"synthetic-access-canary","refresh_token":"synthetic-refresh-canary"}})
+        .to_string(),
+    );
+    let fake = root.path().join("codex");
+    private_file(
+        &fake,
+        r#"#!/bin/bash
+[[ $1 == app-server ]] || exit 1
+while IFS= read -r line; do
+  case $line in
+    *'"initialize"'*) printf '%s\n' '{"id":1,"result":{}}' ;;
+    *'account/rateLimits/read'*) printf '%s\n' '{"id":2,"result":{"rateLimits":{"limitId":"codex","planType":"prolite","primary":{"usedPercent":25,"windowDurationMins":300}}}}' ;;
+  esac
+done
+"#,
+    );
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let context = |login: &std::path::Path| {
+        json!({"version":1,"auth":{"kind":"native_login","directory":login},
+        "harness":{"id":"codex","command":fake},"models":{"model-a":{"id":"model-a","native_model":"model-a"}},"now":1000})
+    };
+    let result = run_script(assets.path(), "codex", &[], &context(&login)).await;
+    // The response's plan wins over the claim; e-mail and default organization come from claims.
+    assert_eq!(
+        result["identity"],
+        json!({"email":"fake@example.test","organization":"Fake Org","plan":"ChatGPT Pro Lite","source":"codex-id-token"})
+    );
+    let text = result.to_string();
+    for secret in ["canary", "uuid", "signature", "eyJ"] {
+        assert!(!text.contains(secret), "{secret}");
+    }
+    // An unreadable login still reports the plan from the response.
+    let result = run_script(
+        assets.path(),
+        "codex",
+        &[],
+        &context(&root.path().join("absent")),
+    )
+    .await;
+    assert_eq!(
+        result["identity"],
+        json!({"plan":"ChatGPT Pro Lite","source":"codex-app-server"})
+    );
+}
+
+/// GLM names its plan level only when the quota response does; OpenCode Go never has one.
+#[tokio::test]
+async fn glm_level_is_the_only_provider_plan_identity() {
+    let assets = exported_assets();
+    let directory = assets.path().join("assets/collectors");
+    let limits = json!([{"type":"TOKENS_LIMIT","percentage":10}]);
+    for (body, expected) in [
+        (
+            json!({"data":{"level":"pro","limits":limits}}),
+            Some(json!({"plan":"GLM Coding Pro","source":"glm-zai-quota"})),
+        ),
+        (
+            json!({"data":{"level":"max","limits":limits}}),
+            Some(json!({"plan":"GLM Coding Max","source":"glm-zai-quota"})),
+        ),
+        (json!({"data":{"level":"two words","limits":limits}}), None),
+        (json!({"data":{"level":7,"limits":limits}}), None),
+        (json!({"data":{"limits":limits}}), None),
+    ] {
+        let (ok, result) = collector_filter(&directory, "glm", &body.to_string()).await;
+        assert!(ok, "{body}");
+        assert_eq!(result.get("identity").cloned(), expected, "{body}");
+    }
+    let (ok, result) = opencode_go_filter(OPENCODE_GO_OK).await;
+    assert!(ok);
+    assert!(result.get("identity").is_none());
+}

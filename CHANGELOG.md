@@ -4,6 +4,86 @@
 
 ### Changed
 
+- `cargo xtask` takes workspace discovery, helper commands, managed-tree checks, test scratch
+  and release text helpers from the shared library `agent-mcp-xtask` (github.com/DKotsyuba/agent-mcp-libs,
+  pinned by commit). Commands, their output and error messages are unchanged. Differences from
+  the previous private helpers: non-`gh` helpers (including the `cargo` acceptance runs of
+  `release publish`) now also drop the Actions token and command-file variables; a helper that
+  cannot be waited on is reaped; the stale test-scratch sweep removes only
+  `xtask-<pid>-<pidns>-<16 hex>` directories of exited processes and leaves older or
+  oddly named entries alone; and the doctest gate reads Cargo's per-target `doctest` flag
+  instead of looking for a library target (same result for this binary-only workspace).
+- The service takes the effective-UID lookup, the bounded ledger read and the exclusive
+  rename from the shared library `agent-mcp-fs` (same source, pinned by commit). Socket and
+  ledger publication open both parent directories once and rename relative to them, so each
+  parent must be readable by the service and an ancestor renamed during publication can no
+  longer redirect the rename. Every publication failure, an occupied destination and an
+  unsupported host included, keeps the fixed `socket_publish_failed` code, and the ledger read
+  keeps its own oversize diagnostic. The socket-directory and ledger-directory checks stay
+  local: the shared policy also refuses a symlink in any ancestor, which would reject homes
+  and socket directories under trusted aliases such as macOS `/var` or `/tmp`.
+
+## 0.5.2
+
+### Added
+
+- Logged-out detection. The probe tells an ended Claude login apart from other credential
+  problems and fails with the new fixed code `credential_logged_out` when the credential
+  file records `loginEnded`, holds neither an access nor a refresh token, or has an expired
+  refresh token and an access token that cannot be used. The code is allowlisted in the
+  owner-collect launcher and never carries a field of the file. Before 0.5.2 this case was
+  `credential_unavailable`, indistinguishable from a missing or unreadable store.
+- Probe failures reach the service. The launcher now reports the allowlisted code of a
+  failed probe through the new owner-only `agent-quota ingest-failure` command (the existing
+  `ingest` method with a `failure` report; it carries no observation and is best effort, so
+  an older service or a refused report never changes the probe's own outcome). The service
+  keeps the last failure per account and source (`code`, `since`, `updated_at`) in an
+  additive table, restarts `since` only when the code changes, and deletes the row when a
+  collection succeeds. A change advances the capacity revision. In-process collection
+  records and clears failures the same way.
+- `status` (and `agent-quota service-status`) lists `probe_failures`; every account of
+  `snapshot` and `pace_snapshot` carries an optional `probe_failures` array, and each
+  provider of `pace_capacity` an optional `probe_failures` array with `code`, `since`,
+  `login_hint` and the owner-set `account_title`. All fields are additive and omitted when
+  nothing failed, so existing clients keep working. The legacy `capacity` read is unchanged.
+- The `UserPromptSubmit` hook says why a provider has no usable data, for example
+  `claude · LOGGED OUT since 07:46 — run /login for account Claude Max (work)`, instead of
+  `unknown 5h (stale: 1h old)`. A provider that still has fresh data keeps its line and
+  gets the failure appended; other codes read `probe failing since 07:46: <code>`.
+- New optional source key `login_hint` (at most 128 bytes, printable) replaces the default
+  `log in again` in that line, for example `login_hint = "run /login"`.
+
+### Upgrade
+
+- The launcher script changed: run `agent-quota export-assets` and install the new
+  `agent-quota-owner-collect.sh` together with the new binary, or failures stay unreported.
+  Without it the service and hook work as before.
+
+## 0.5.1
+
+### Added
+
+- Account identity: every account of `snapshot` and `pace_snapshot` can carry an
+  optional, non-secret `identity` object (`title`, `email`, `organization`, `plan`,
+  `source`; each optional, omitted when unknown) so a dashboard can name the concrete
+  subscription instead of a generic label. Version-1 collector output accepts an
+  optional `identity` (null or empty clears; absent keeps the last observation), stored
+  per account in an additive table. The Claude collector reads the e-mail, organization,
+  subscription type and rate-limit tier from the login directory (Quota passes the
+  nonsecret path as `auth.directory`); Codex takes the plan from the rate-limit response
+  and the e-mail, plan and default organization from the `auth.json` ID token claims; GLM
+  reports its `level`. OpenCode Go reports none. A new optional `title` on a source is
+  published as `identity.title`. Tokens, keys and provider ids never enter it, and agent
+  reads, the hook and the MCP tools do not carry it. See
+  [Account identity](docs/api.md#account-identity).
+
+### Changed
+
+- Quota history keeps sparse evidence for each active reset cycle alongside
+  the global recent buffer. Risk and pace projections use the cycle-to-date
+  burn rate so a brief burst does not dominate a weekly forecast. Dashboard
+  reads expose the recent and cycle rates, their spans and the rate basis.
+
 - MCP text presentation now comes from the shared library `agent-mcp-presentation`
   (github.com/DKotsyuba/agent-mcp-libs, pinned by commit) instead of the private
   copy `crates/mcp-presentation`; rendered output is unchanged.

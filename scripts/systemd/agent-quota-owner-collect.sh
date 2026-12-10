@@ -95,6 +95,7 @@ run_as() {
 probe_code() {
     case $1 in
         'quota probe: credential_unavailable' | 'quota probe: credential_expired' | \
+        'quota probe: credential_logged_out' | \
         'quota probe: credential_refresh_failed' | 'quota probe: credential_refresh_limited' | \
         'quota probe: credential_refresh_unsupported_host' | \
         'quota probe: credential_refresh_unsupported_host (credential_refresh_policy_cache_unknown)' | \
@@ -118,6 +119,17 @@ read_probe_code() {
     })
     /usr/bin/cat >/dev/null
     printf '%s' "$line"
+}
+
+# Tell the service which allowlisted failure ended a probe, so it can show a logged-out
+# account instead of silently aging data. Best effort: neither a refusal nor an older
+# service changes the probe's own outcome, and only the fixed code leaves this script.
+report_failure() {
+    run_as "$AQ_SERVICE_USER" \
+        PATH=/usr/bin:/bin TMPDIR="$AQ_SERVICE_TMP" TMP="$AQ_SERVICE_TMP" TEMP="$AQ_SERVICE_TMP" \
+        "$AQ_BINARY" ingest-failure --socket "$AQ_SOCKET" --account "$AQ_ACCOUNT" \
+        --provider "$AQ_PROVIDER" --source "$AQ_SOURCE" --code "$1" \
+        9<&- >/dev/null 2>&1 || :
 }
 
 # Capture a complete probe before submitting it; no credential or envelope is logged.
@@ -146,6 +158,7 @@ collect() {
         if (( ${#observation} < max_observation )); then
             code=$(probe_code "${observation##*$'\n'}")
         fi
+        [[ -z $code ]] || report_failure "$code"
         printf '%s\n' "quota owner collection: probe failed${code:+: $code}" >&2
         return 1
     fi

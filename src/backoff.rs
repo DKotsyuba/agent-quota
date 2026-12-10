@@ -3,7 +3,7 @@ use crate::quota::AccountId;
 use std::{
     collections::BTreeMap,
     fs::{DirBuilder, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -38,6 +38,8 @@ const MAX_LEDGER_BYTES: u64 = 1024 * 1024;
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 /// Checks the private ledger directory without following a symlink.
+/// Kept local rather than the shared `agent-mcp-fs` directory policy, which also
+/// refuses a symlink in any ancestor; a home under a trusted alias stays accepted.
 fn ledger_dir(home: &Path, create: bool) -> io::Result<Option<PathBuf>> {
     let path = home.join("capacity");
     if create {
@@ -52,8 +54,7 @@ fn ledger_dir(home: &Path, create: bool) -> io::Result<Option<PathBuf>> {
         Err(error) if !create && error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    // SAFETY: geteuid has no pointer arguments or side effects.
-    let uid = unsafe { libc::geteuid() };
+    let uid = agent_mcp_fs::effective_uid();
     if !metadata.file_type().is_dir() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -65,8 +66,7 @@ fn ledger_dir(home: &Path, create: bool) -> io::Result<Option<PathBuf>> {
 
 /// Rejects links, foreign ownership and shared access before reading or replacing a ledger.
 fn valid_ledger(metadata: &std::fs::Metadata) -> bool {
-    // SAFETY: geteuid has no pointer arguments or side effects.
-    let uid = unsafe { libc::geteuid() };
+    let uid = agent_mcp_fs::effective_uid();
     metadata.file_type().is_file()
         && metadata.uid() == uid
         && metadata.mode() & 0o077 == 0
@@ -143,14 +143,14 @@ impl AccountBackoff {
                 "unsafe backoff ledger",
             ));
         }
-        let mut bytes = Vec::new();
-        file.take(MAX_LEDGER_BYTES + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_LEDGER_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "backoff ledger too large",
-            ));
-        }
+        // The shared read reports only its generic oversize kind; keep this diagnostic.
+        let bytes = agent_mcp_fs::read_bounded(&file, MAX_LEDGER_BYTES).map_err(|error| {
+            if error.kind() == io::ErrorKind::InvalidData {
+                io::Error::new(io::ErrorKind::InvalidData, "backoff ledger too large")
+            } else {
+                error
+            }
+        })?;
         let text = match std::str::from_utf8(&bytes) {
             Ok(text) => text,
             Err(_) => return Ok(Self::default()),
@@ -279,6 +279,7 @@ fn safe_failure_issue(issue: &str) -> bool {
         "collector_output_invalid",
         "collector_output_contains_credential",
         CREDENTIAL_UNAVAILABLE,
+        "credential_logged_out",
         STORE_FAILED,
     ];
     KNOWN.contains(&issue)
