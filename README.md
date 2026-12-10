@@ -276,3 +276,7 @@ then create and push an annotated tag yourself. Publishing tests the exact shipp
 local changes and the next template. `template upgrade --dry-run` writes nothing.
 Apply the reviewed plan through Git; conflicting local changes and Cargo dependencies need review.
 The build has no live dependency on the private template repository.
+
+## Agent skill
+
+[`skills/agent-quota/SKILL.md`](skills/agent-quota/SKILL.md) tells a coding agent what this service is, what it enables and where its boundary lies.
