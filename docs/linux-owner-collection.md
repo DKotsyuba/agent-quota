@@ -65,13 +65,12 @@ single-flight lock and the attempt ledger. The probe env file needs no other
 change. The CLI writes the login store itself; Quota does not change its owner
 or mode. A renewal adds at most 90 seconds to a probe, well inside the unit's
 15-minute deadline.
-The owner chose automatic continuation even after an interrupted probe or lost
+Collection continues automatically even after an interrupted probe or lost
 ingest acknowledgement. An older ingest may therefore finish after a later
 probe, or a collector may outlive an abnormal termination. This can temporarily
 produce stale or contradictory quota facts; the launcher does not claim an
 idempotent receipt or a cross-process transaction. `KillMode=control-group`
-helps systemd stop its children; the real-child timeout and cgroup cleanup were
-observed on dobi (see below).
+helps systemd stop its children after a timeout.
 
 ## Reset-credit redemption
 
@@ -184,17 +183,9 @@ the service could not read the owner's synthetic secret, and exercised allowed
 reads, rejected writes and a rejected unlisted UID. That container had no
 network or host mounts and used a synthetic PAM configuration.
 
-On dobi (Ubuntu 24.04.5 LTS x86-64), a privileged qualification (run
-`9e478e83da01`, all observations passed) ran the launcher through the host's
-PAM `runuser` and systemd with four distinct UIDs: credential and socket DAC
-denials, peer-UID denial, a hung child ended by `TimeoutStartSec` with its
-cgroup removed, a later run succeeding, and a clean serve stop. It used a
-synthetic fixture provider and an earlier candidate binary (SHA-256 `2d3c142b`)
-of the same source line, not the exact release bytes. Separately, the real
-Claude quota-metadata endpoint was read once by the executing user's own native
-login (no model turn), and an isolated same-UID user-systemd service collected
-real Codex quota metadata. Real GLM logins, other hosts and macOS Keychain
-behavior remain unverified.
+Host PAM/systemd behavior, real provider logins on other hosts and macOS
+Keychain behavior are not covered by these tests; qualification is recorded in
+`family.toml` and the changelog.
 Do not remove an existing Run launcher or change its live paths until the
 operator has reviewed and verified the replacement for that deployment.
 

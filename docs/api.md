@@ -1021,8 +1021,8 @@ The current storage logic, inherited from agent-run, does not provide an
 idempotent external receipt or a general out-of-order observation fence. An
 operator scheduling external probes must prevent overlapping normal invocations
 for the same physical account and its sources through the ingest response. The
-optional launcher serializes invocations, but the owner chose automatic
-continuation after an interrupted probe or an unknown ingest outcome: an earlier
+optional launcher serializes invocations, but automatic
+continuation follows an interrupted probe or an unknown ingest outcome: an earlier
 operation may still finish later. Different sources for one physical window also
 need ordered scheduling: an old zero arriving after a newer positive observation
 can re-establish a latch.
@@ -1032,4 +1032,4 @@ read another user's login. An optional [Linux launcher example](linux-owner-coll
 is provided for a root-managed scheduler; it is not installed or enabled by
 Quota. The operator must arrange its trusted configuration, private worker home,
 and separate execution identities. The synthetic tests in this repository do not qualify the real cross-UID path;
-it was qualified separately on dobi (see the Linux launcher document). macOS is unqualified.
+host qualification is recorded in `family.toml` and the changelog. macOS is unqualified.
