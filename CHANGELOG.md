@@ -2,8 +2,15 @@
 
 ## Unreleased
 
+## 0.5.3
+
 ### Changed
 
+- Reuse the validated collection plan while the exact configuration bytes remain
+  unchanged. Reload a changed revision once, preserve the last valid settings on
+  failure, and retain the configuration fences for delegated observations.
+- Validate Quota IPC requests through one field-checking path. Supported methods,
+  request fields, error codes, and snapshot schemas are unchanged.
 - `cargo xtask` takes workspace discovery, helper commands, managed-tree checks, test scratch
   and release text helpers from the shared library `agent-mcp-xtask` (github.com/DKotsyuba/agent-mcp-libs,
   pinned by commit). Commands, their output and error messages are unchanged. Differences from
