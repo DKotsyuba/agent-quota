@@ -100,6 +100,9 @@ probe_code() {
         'quota probe: credential_refresh_unsupported_host' | \
         'quota probe: credential_refresh_unsupported_host (credential_refresh_policy_cache_unknown)' | \
         'quota probe: credential_refresh_cleanup_unconfirmed' | \
+        'quota probe: claude_usage_transport_failed' | 'quota probe: claude_usage_auth_rejected' | \
+        'quota probe: claude_usage_rate_limited' | 'quota probe: claude_usage_http_failed' | \
+        'quota probe: claude_usage_response_invalid' | \
         'quota probe: external_probe_failed' | \
         'quota probe: external_config_invalid' | 'quota probe: external_source_unavailable' | \
         'quota probe: collector_output_invalid' | 'quota probe: collector_output_empty' | \

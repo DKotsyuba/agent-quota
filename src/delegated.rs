@@ -96,6 +96,7 @@ pub(crate) fn now() -> Result<f64, String> {
 /// Runs one configured external collector under this process's UID and returns only verified facts.
 ///
 /// Credentials exist only in private stdin; raw diagnostics and credential echoes never escape.
+/// The supplied Claude collector's reserved exit codes become fixed failure reasons.
 /// The existing collector owns bounded execution and child cleanup. The returned revision hashes
 /// the exact config bytes read before collection, fencing changes while the worker is running.
 pub(crate) async fn probe(
@@ -122,7 +123,19 @@ pub(crate) async fn probe(
         .ok_or("external_source_unavailable")?;
     let observation = collector::run(collector, &context, home)
         .await
-        .map_err(|_| "external_probe_failed")?;
+        .map_err(|code| {
+            if unit.auth_family != "anthropic" || source != "claude-oauth-usage" {
+                return "external_probe_failed";
+            }
+            match code.as_str() {
+                "collector_exit_status:90" => "claude_usage_transport_failed",
+                "collector_exit_status:91" => "claude_usage_auth_rejected",
+                "collector_exit_status:92" => "claude_usage_rate_limited",
+                "collector_exit_status:93" => "claude_usage_http_failed",
+                "collector_exit_status:94" => "claude_usage_response_invalid",
+                _ => "external_probe_failed",
+            }
+        })?;
     if credentials::output_contains_credential(&observation, &context) {
         return Err("collector_output_contains_credential".into());
     }
@@ -195,6 +208,11 @@ pub(crate) const PROBE_FAILURE_CODES: &[&str] = &[
     credentials::CREDENTIAL_REFRESH_UNSUPPORTED_HOST,
     credentials::CREDENTIAL_REFRESH_POLICY_CACHE_UNKNOWN,
     credentials::CREDENTIAL_REFRESH_CLEANUP_UNCONFIRMED,
+    "claude_usage_transport_failed",
+    "claude_usage_auth_rejected",
+    "claude_usage_rate_limited",
+    "claude_usage_http_failed",
+    "claude_usage_response_invalid",
     "external_probe_failed",
     "external_config_invalid",
     "external_source_unavailable",
@@ -641,6 +659,7 @@ source = "provider-quota"
                 "collector_output_invalid",
             ),
             (observation(), 7, "external_probe_failed"),
+            (observation(), 92, "external_probe_failed"),
         ] {
             let directory = tempfile::tempdir().unwrap();
             let path = probe_fixture(directory.path(), &output, exit);
@@ -651,6 +670,39 @@ source = "provider-quota"
                     "account-one",
                     "openai",
                     "provider-quota"
+                )
+                .await
+                .unwrap_err(),
+                expected
+            );
+        }
+    }
+
+    /// Only reserved Claude usage collector exits become fixed Claude usage diagnostics.
+    #[tokio::test]
+    async fn probe_reports_safe_claude_usage_errors() {
+        for (exit, expected) in [
+            (90, "claude_usage_transport_failed"),
+            (91, "claude_usage_auth_rejected"),
+            (92, "claude_usage_rate_limited"),
+            (93, "claude_usage_http_failed"),
+            (94, "claude_usage_response_invalid"),
+            (95, "external_probe_failed"),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = probe_fixture(directory.path(), &observation(), exit);
+            let contents = std::fs::read_to_string(&path)
+                .unwrap()
+                .replace("auth_family = \"openai\"", "auth_family = \"anthropic\"")
+                .replace("provider-quota", "claude-oauth-usage");
+            std::fs::write(&path, contents).unwrap();
+            assert_eq!(
+                probe(
+                    &path,
+                    directory.path(),
+                    "account-one",
+                    "openai",
+                    "claude-oauth-usage"
                 )
                 .await
                 .unwrap_err(),

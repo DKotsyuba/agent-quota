@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## 0.5.4
+
+### Fixed
+
+- Report fixed diagnostic codes for Claude usage fetch failures through the
+  existing owner collector and service status. The codes distinguish rejected
+  authorization, rate limiting, other HTTP errors, transport failures, and
+  rejected response formats without exposing response content.
+- Deploy the binary, exported Claude usage collector, and exported owner
+  launcher together to enable the diagnostic codes on existing Linux timers.
+
 ## 0.5.3
 
 ### Changed

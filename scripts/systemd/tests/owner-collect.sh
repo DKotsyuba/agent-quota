@@ -126,7 +126,10 @@ for diagnostic in 'synthetic-private-diagnostic' 'quota probe: SYNTHETIC_SECRET_
     'quota probe: credential_refresh_failed' \
     'quota probe: credential_refresh_limited' 'quota probe: credential_refresh_unsupported_host' \
     'quota probe: credential_refresh_unsupported_host (credential_refresh_policy_cache_unknown)' \
-    'quota probe: credential_refresh_cleanup_unconfirmed'; do
+    'quota probe: credential_refresh_cleanup_unconfirmed' \
+    'quota probe: claude_usage_transport_failed' 'quota probe: claude_usage_auth_rejected' \
+    'quota probe: claude_usage_rate_limited' 'quota probe: claude_usage_http_failed' \
+    'quota probe: claude_usage_response_invalid'; do
     printf '%s\n' "$diagnostic" > "$fixture/probe-fail"
     rm -f "$fixture/failure-args"
     if collect 2>"$fixture/error"; then
@@ -135,7 +138,7 @@ for diagnostic in 'synthetic-private-diagnostic' 'quota probe: SYNTHETIC_SECRET_
     fi
     [[ ! -e $fixture/ingest-calls && ! -e $fixture/lock/probe-diagnostic ]]
     case $diagnostic in
-        'quota probe: credential_'*)
+        'quota probe: credential_'*|'quota probe: claude_usage_'*)
             expected="quota owner collection: probe failed: ${diagnostic#quota probe: }"
             # The fixed code, and only it, reaches the service as an ingest-failure call.
             [[ $(/usr/bin/tail -n 1 "$fixture/failure-args") == "${diagnostic#quota probe: }" ]]

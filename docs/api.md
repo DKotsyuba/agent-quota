@@ -283,8 +283,12 @@ it. `code` is one of `credential_unavailable`, `credential_expired`,
 `credential_refresh_unsupported_host` (also with the suffix
 ` (credential_refresh_policy_cache_unknown)`), `credential_refresh_cleanup_unconfirmed`,
 `external_probe_failed`, `external_config_invalid`, `external_source_unavailable`,
-`collector_output_invalid`, `collector_output_empty` and
-`collector_output_contains_credential`. Treat unknown codes as a generic failure. No
+`collector_output_invalid`, `collector_output_empty`, and
+`collector_output_contains_credential`. The bundled Claude collector also reports
+`claude_usage_transport_failed`, `claude_usage_auth_rejected` (HTTP 401 or 403),
+`claude_usage_rate_limited` (429), `claude_usage_http_failed` (other non-success HTTP
+responses), and `claude_usage_response_invalid` (the usage parser rejected the response).
+Treat unknown codes as a generic failure. No
 secret, file content or free-form diagnostic is ever stored or published. Only
 configured sources are listed. `login_hint` and `account_title` are the owner's text
 from the configuration (`login_hint`, `title`); the hook shows them so an agent can tell
