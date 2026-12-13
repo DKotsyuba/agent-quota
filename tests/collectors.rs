@@ -173,6 +173,50 @@ async fn http_collectors_preserve_auth_and_normalized_windows() {
     }
 }
 
+/// The exported Claude script separates fetch and parser failures without exposing the body.
+#[tokio::test]
+async fn claude_usage_collector_classifies_failures() {
+    let assets = exported_assets();
+    let script = assets.path().join("assets/collectors/claude.sh");
+    for (status, code) in [
+        ("invalid", 90),
+        ("401 Unauthorized", 91),
+        ("403 Forbidden", 91),
+        ("429 Too Many Requests", 92),
+        ("503 Unavailable", 93),
+        ("302 Found", 93),
+        ("200 OK", 94),
+    ] {
+        let (url, server) = endpoint_with_status(status, r#"{"private":"SYNTHETIC_BODY"}"#);
+        let mut child = tokio::process::Command::new("/bin/bash")
+            .arg(&script)
+            .arg(url)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let context = json!({"version":1,"auth":{"kind":"token","token":"synthetic-fixture-token"},
+            "models":{"sonnet":{"id":"sonnet","native_model":"sonnet"}},"now":1000});
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(context.to_string().as_bytes())
+            .await
+            .unwrap();
+        let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{status}");
+        assert!(output.stdout.is_empty());
+        assert!(output.stderr.is_empty());
+        server.join().unwrap();
+    }
+}
+
 /// Contradictory provider data fails before becoming quota evidence.
 #[tokio::test]
 async fn supplied_parsers_reject_invalid_provider_data() {

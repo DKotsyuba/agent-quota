@@ -37,9 +37,8 @@ An administrator must review and arrange the deployment separately:
 The launcher waits for a successful bounded probe before a single ingest. It
 does not print the observation or child diagnostics. Normal collection errors
 and an unknown ingest result fail that invocation; the timer can try again.
-The probe's diagnostic line is written to a root-private file in the lock
-directory and removed after the run. Only an allowlisted fixed code is appended
-to the journal message, for example
+The launcher reads the probe's diagnostic through a bounded pipe. Only an
+allowlisted fixed code is appended to the journal message, for example
 `quota owner collection: probe failed: credential_expired`,
 `...: credential_logged_out` (the provider ended the login),
 `...: credential_refresh_failed`, `...: credential_refresh_limited`,
@@ -54,6 +53,13 @@ failure or the exit status), so `service-status`, the snapshots and the hook sho
 for example `LOGGED OUT since 07:46` instead of silently aging data (see
 [probe failures](api.md#probe-failures)). A service without this method simply
 refuses the call. Install the matching launcher and binary together.
+
+The bundled Claude usage collector distinguishes HTTP auth rejection, rate limiting,
+other HTTP errors, transport failure, and unrecognized responses. Its Bash script
+reserves exit codes 90–94 when used as the Anthropic source `claude-oauth-usage`. To use these
+diagnostics in a timer, deploy the matching binary and its exported
+`collectors/claude.sh` and `systemd/agent-quota-owner-collect.sh` to the configured
+locations. The next normal timer run reports the result without logging the response.
 
 For a Claude login, `refresh_oauth = true` in the source's `[sources.harness]`
 lets the probe renew a token near expiry through one isolated print-mode turn of

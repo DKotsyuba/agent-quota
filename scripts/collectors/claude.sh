@@ -41,7 +41,26 @@ fi
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || version=2.1.326
 url=${1:-https://api.anthropic.com/api/oauth/usage}
 case "$url" in *\?*) url="$url&cedar_ember=1" ;; *) url="$url?cedar_ember=1" ;; esac
-printf 'Authorization: Bearer %s\nanthropic-beta: oauth-2025-04-20\nUser-Agent: claude-cli/%s (external, cli)\nx-app: cli\n' "$token" "$version" |
-  curl -q --fail --silent --show-error --connect-timeout 10 --max-time 25 --max-filesize 2097152 --header @- \
-    "$url" |
-  jq -e -L "$directory" --argjson ctx "$metadata" -f "$directory/claude.jq"
+# Stream the body straight to jq and return only status numbers to the shell.
+# The reserved exit codes below are mapped to fixed probe diagnostics in delegated.rs.
+exec 3>&1
+statuses=$(
+  {
+    printf 'Authorization: Bearer %s\nanthropic-beta: oauth-2025-04-20\nUser-Agent: claude-cli/%s (external, cli)\nx-app: cli\n' "$token" "$version" |
+      curl -q --fail --silent --connect-timeout 10 --max-time 25 --max-filesize 2097152 --header @- \
+        --write-out '%{stderr}%{http_code} ' "$url" 2>&4 |
+      jq -e -L "$directory" --argjson ctx "$metadata" -f "$directory/claude.jq" >&3 2>/dev/null
+    printf '%s\n' "${PIPESTATUS[*]}" >&4
+  } 4>&1
+) || exit 90
+exec 3>&-
+read -r http_status _ curl_status parser_status <<< "$statuses"
+case $curl_status in 0|22) ;; *) exit 90 ;; esac
+case $http_status in
+  2??) [[ $curl_status == 0 ]] || exit 90 ;;
+  401|403) exit 91 ;;
+  429) exit 92 ;;
+  [345]??) exit 93 ;;
+  *) exit 90 ;;
+esac
+[[ $parser_status == 0 ]] || exit 94

@@ -168,6 +168,17 @@ If a client splits an oversized request, equal source epoch and revision do not
 make independently evaluated replies one atomic time snapshot. The client must
 not silently combine them into a complete simultaneous ranking.
 
+For example, a model with `state_validity.at` equal to the caller's current time
+has expired even when collection coverage is complete. A model in a partial
+snapshot can still have fresh exact-account evidence. A caller that requires
+complete collection must enforce that separate condition.
+
+Use the per-account `snapshot` model row when matching a new observation to
+a failed attempt. Account-free `pace_capacity` can report a model's newest
+observation across several bindings while taking `valid_until` and the window
+details from the winning binding. Those fields cannot prove that one account
+supplied both the newest observation and the winning deadline.
+
 Requests are capped at 64 KiB for reads, 256 account IDs, and 256 bytes for a
 model name. Responses are capped at 4 MiB; the service refuses oversized views
 and retained histories over 50,000 rows per account instead of silently cutting
@@ -272,8 +283,12 @@ it. `code` is one of `credential_unavailable`, `credential_expired`,
 `credential_refresh_unsupported_host` (also with the suffix
 ` (credential_refresh_policy_cache_unknown)`), `credential_refresh_cleanup_unconfirmed`,
 `external_probe_failed`, `external_config_invalid`, `external_source_unavailable`,
-`collector_output_invalid`, `collector_output_empty` and
-`collector_output_contains_credential`. Treat unknown codes as a generic failure. No
+`collector_output_invalid`, `collector_output_empty`, and
+`collector_output_contains_credential`. The bundled Claude collector also reports
+`claude_usage_transport_failed`, `claude_usage_auth_rejected` (HTTP 401 or 403),
+`claude_usage_rate_limited` (429), `claude_usage_http_failed` (other non-success HTTP
+responses), and `claude_usage_response_invalid` (the usage parser rejected the response).
+Treat unknown codes as a generic failure. No
 secret, file content or free-form diagnostic is ever stored or published. Only
 configured sources are listed. `login_hint` and `account_title` are the owner's text
 from the configuration (`login_hint`, `title`); the hook shows them so an agent can tell

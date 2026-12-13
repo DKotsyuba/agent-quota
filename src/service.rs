@@ -3,7 +3,7 @@ use crate::{
     advice,
     backoff::AccountBackoff,
     collector,
-    config::{ExecutionMode, LimitsSource, QuotaConfig, SourceConfig},
+    config::{ExecutionMode, LimitsSource, QuotaConfig, Settings, SourceConfig},
     credentials, delegated,
     forecast::{self, Forecast, Key, RateEvidence, Sample, WindowExplanation},
     pace,
@@ -39,14 +39,6 @@ const MAX_VIEW_WINDOWS: usize = 4096;
 /// Bounds per-request window and model comparisons before constructing a response.
 const MAX_VIEW_COMPARISONS: usize = 250_000;
 
-/// One validated, last-accepted configuration and its deduplicated collector plan.
-#[derive(Clone)]
-struct Settings {
-    config: QuotaConfig,
-    sources: Vec<SourceConfig>,
-    revision: String,
-}
-
 /// Safe, nonsecret status of one configured collector round.
 #[derive(Clone, Serialize)]
 struct SourceReport {
@@ -79,12 +71,12 @@ struct ExternalReport {
     revision: i64,
 }
 
-/// Owned service state. Mutexes serialize the single SQLite connection and reports.
+/// Owned service state. Publish a new collection plan under settings then store lock order.
 pub(crate) struct Engine {
     home: PathBuf,
     _home_lock: File,
     config_path: PathBuf,
-    settings: Mutex<Settings>,
+    settings: Mutex<Arc<Settings>>,
     store: Mutex<QuotaStore>,
     backoff: Mutex<AccountBackoff>,
     last_round: Mutex<Option<RoundReport>>,
@@ -149,6 +141,19 @@ fn lock_home(home: &Path) -> Result<File, String> {
     Ok(file)
 }
 
+/// Ensures scheduled accounts exist before their configuration becomes visible.
+fn register_accounts<'a>(
+    store: &mut QuotaStore,
+    accounts: impl IntoIterator<Item = &'a AccountId>,
+) -> Result<(), &'static str> {
+    for account in accounts {
+        store
+            .register_account(account)
+            .map_err(|_| "storage_error")?;
+    }
+    Ok(())
+}
+
 impl Engine {
     /// Opens one private quota home and validates configuration before starting work.
     pub(crate) fn open(home: &Path, config_path: &Path) -> Result<Arc<Self>, String> {
@@ -157,26 +162,17 @@ impl Engine {
         }
         let home = prepare_home(home)?;
         let home_lock = lock_home(&home)?;
-        let (config, revision) = QuotaConfig::load_versioned(config_path)?;
-        let sources = config.plan()?;
+        let settings = Settings::load(config_path)?;
         let mut store =
             QuotaStore::open(&home.join("quota.sqlite")).map_err(|_| "storage_error".to_owned())?;
-        for source in &sources {
-            store
-                .register_account(&source.account)
-                .map_err(|_| "storage_error")?;
-        }
+        register_accounts(&mut store, settings.scheduled_accounts())?;
         let source_epoch = store.epoch().map_err(|_| "storage_error")?;
         let backoff = AccountBackoff::load(&home).map_err(|_| "backoff_unavailable")?;
         Ok(Arc::new(Self {
             home,
             _home_lock: home_lock,
             config_path: config_path.to_path_buf(),
-            settings: Mutex::new(Settings {
-                config,
-                sources,
-                revision,
-            }),
+            settings: Mutex::new(Arc::new(settings)),
             store: Mutex::new(store),
             backoff: Mutex::new(backoff),
             last_round: Mutex::new(None),
@@ -186,25 +182,26 @@ impl Engine {
         }))
     }
 
-    /// Reloads valid configuration; a failed revision never replaces the last accepted one.
-    fn reload(&self) -> Result<Settings, String> {
-        let (config, revision) = QuotaConfig::load_versioned(&self.config_path)?;
-        let sources = config.plan()?;
-        {
-            let mut store = self.store.lock().map_err(|_| "internal_error")?;
-            for source in &sources {
-                store
-                    .register_account(&source.account)
-                    .map_err(|_| "storage_error")?;
+    /// Reuses the accepted plan for unchanged bytes and publishes a new plan only after validation.
+    fn reload(&self) -> Result<Arc<Settings>, String> {
+        // Serialize the file observation with publication so competing reloads cannot publish out of order.
+        let mut current = self.settings.lock().map_err(|_| "internal_error")?;
+        let (bytes, revision) = Settings::read_versioned(&self.config_path)?;
+        if revision != current.revision {
+            let next = Settings::parse(&bytes, revision)?;
+            let previous_accounts = current.scheduled_accounts();
+            let next_accounts = next.scheduled_accounts();
+            let mut added = next_accounts
+                .difference(&previous_accounts)
+                .copied()
+                .peekable();
+            if added.peek().is_some() {
+                let mut store = self.store.lock().map_err(|_| "internal_error")?;
+                register_accounts(&mut store, added)?;
             }
+            *current = Arc::new(next);
         }
-        let settings = Settings {
-            config,
-            sources,
-            revision,
-        };
-        *self.settings.lock().map_err(|_| "internal_error")? = settings.clone();
-        Ok(settings)
+        Ok(Arc::clone(&current))
     }
 
     /// Returns the latest nonsecret service and collection status.
@@ -424,7 +421,7 @@ impl Engine {
             observed_at: started,
             ok: all_ok && !save_failed,
             error: save_failed.then(|| "backoff_persist_failed".to_owned()),
-            config_revision: Some(settings.revision),
+            config_revision: Some(settings.revision.clone()),
             sources: results,
         };
         *self.last_round.lock().map_err(|_| "internal_error")? = Some(report);
@@ -437,26 +434,18 @@ impl Engine {
             return self.ingest_failure(envelope);
         }
         let settings = self.settings.lock().map_err(|_| "internal_error")?;
-        let (config, revision) =
-            QuotaConfig::load_versioned(&self.config_path).map_err(|_| "config_changed")?;
-        if revision != settings.revision {
-            return Err("config_changed");
-        }
-        let verified = delegated::verify(&config, &revision, envelope, now())
-            .map_err(|_| "invalid_observation")?;
+        self.check_config_revision(&settings.revision)?;
+        let verified =
+            delegated::verify(&settings, envelope, now()).map_err(|_| "invalid_observation")?;
         let mut store = self.store.lock().map_err(|_| "internal_error")?;
         let mut reports = self.external_reports.lock().map_err(|_| "internal_error")?;
-        let (_, rechecked) =
-            QuotaConfig::load_versioned(&self.config_path).map_err(|_| "config_changed")?;
-        if rechecked != revision {
-            return Err("config_changed");
-        }
+        self.check_config_revision(&settings.revision)?;
         let at = now();
         let committed = store
             .record_snapshot(
                 &verified.runtime,
                 &verified.snapshot,
-                config.sample_retention,
+                settings.config.sample_retention,
                 at,
             )
             .map_err(|_| "outcome_unknown")?;
@@ -465,7 +454,7 @@ impl Engine {
             account: account.clone(),
             provider: verified.runtime,
             source: verified.source.clone(),
-            config_revision: revision,
+            config_revision: settings.revision.clone(),
             accepted_at: at,
             revision: committed,
         };
@@ -480,13 +469,23 @@ impl Engine {
         Ok(json!({"stored":true,"revision":revision}))
     }
 
+    /// Fences ingestion against an edit to the exact bytes behind the accepted settings.
+    fn check_config_revision(&self, accepted_revision: &str) -> Result<(), &'static str> {
+        let (_, revision) =
+            Settings::read_versioned(&self.config_path).map_err(|_| "config_changed")?;
+        if revision != accepted_revision {
+            return Err("config_changed");
+        }
+        Ok(())
+    }
+
     /// Stores the allowlisted failure code of a probe that the credential owner could not
     /// complete. The report is checked against the current configuration but carries no
     /// observation, so it never changes quota facts.
     fn ingest_failure(&self, envelope: Value) -> Result<Value, &'static str> {
         let settings = self.current_settings()?;
-        let failure = delegated::verify_failure(&settings.config, envelope)
-            .map_err(|_| "invalid_observation")?;
+        let failure =
+            delegated::verify_failure(&settings, envelope).map_err(|_| "invalid_observation")?;
         let mut store = self.store.lock().map_err(|_| "internal_error")?;
         store
             .record_probe_failure(&failure.account, &failure.source, &failure.code, now())
@@ -495,7 +494,7 @@ impl Engine {
     }
 
     /// Returns the current valid configuration, or the last accepted one.
-    fn current_settings(&self) -> Result<Settings, &'static str> {
+    fn current_settings(&self) -> Result<Arc<Settings>, &'static str> {
         match self.reload() {
             Ok(settings) => Ok(settings),
             Err(_) => Ok(self.settings.lock().map_err(|_| "internal_error")?.clone()),
@@ -1647,6 +1646,50 @@ instance = "fixture-instance"
             .record_snapshot("glm", &snapshot, 10, at)
             .unwrap();
         (root, engine, config, account)
+    }
+
+    /// Unchanged configuration needs no account writes. Bad edits preserve the last plan.
+    #[test]
+    fn reload_only_registers_accounts_after_valid_config_changes() {
+        let (_root, engine, path, _) = redeem_fixture();
+        let revision = engine.settings.lock().unwrap().revision.clone();
+        let database = rusqlite::Connection::open(engine.home.join("quota.sqlite")).unwrap();
+        database
+            .execute_batch(
+                "CREATE TRIGGER reject_repeat_registration BEFORE INSERT ON provider_accounts
+                 WHEN NEW.account_id = 'fixture' BEGIN SELECT RAISE(ABORT, 'repeated account'); END;",
+            )
+            .unwrap();
+        let original = engine.settings.lock().unwrap().clone();
+        assert!(Arc::ptr_eq(&engine.reload().unwrap(), &original));
+
+        std::fs::write(&path, "interval_seconds = 0").unwrap();
+        assert_eq!(
+            engine.reload().err().as_deref(),
+            Some("config_bounds_invalid")
+        );
+        assert_eq!(engine.current_settings().unwrap().revision, revision);
+        assert_eq!(
+            engine.snapshot(&[], None).unwrap()["config_revision"],
+            revision
+        );
+
+        let added = REDEEM_CONFIG
+            .replace("\"fixture\"", "\"second\"")
+            .replace("fixture-instance", "second-instance");
+        std::fs::write(&path, format!("{REDEEM_CONFIG}\n{added}")).unwrap();
+        let changed = engine.reload().unwrap();
+        assert_ne!(changed.revision, revision);
+        assert_eq!(changed.sources.len(), 2);
+        assert_eq!(
+            engine.snapshot(&[], None).unwrap()["config_revision"],
+            changed.revision
+        );
+
+        std::fs::write(&path, REDEEM_CONFIG).unwrap();
+        let restored = engine.reload().unwrap();
+        assert_eq!(restored.revision, revision);
+        assert_eq!(restored.sources.len(), 1);
     }
 
     /// A trigger exists only while a request waits for a launcher: expiry and a claim

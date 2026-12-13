@@ -7,7 +7,7 @@
 
 use crate::{
     collector::{self, CollectorBinding},
-    config::{QuotaConfig, SourceConfig},
+    config::{Settings, SourceConfig},
     credentials, delegated, refresh,
     store::RedeemClaim,
 };
@@ -330,15 +330,15 @@ pub(crate) async fn execute(
         return Err("redeem_claim_invalid");
     }
     let finish = |state: &str, reason: &str| claim.outcome(state, Some(reason));
-    let Ok((config, revision)) = QuotaConfig::load_versioned(config_path) else {
+    let Ok(settings) = Settings::load(config_path) else {
         return Ok(finish("failed", "config_unavailable"));
     };
     // The request was admitted for one exact configuration. A different file here
     // could name another credential or script, so nothing is resolved or run.
-    if revision != claim.config_revision {
+    if settings.revision != claim.config_revision {
         return Ok(finish("failed", "owner_binding_changed"));
     }
-    let Ok(unit) = delegated::binding(&config, account, provider, source) else {
+    let Ok(unit) = delegated::binding(&settings, account, provider, source) else {
         return Ok(finish("failed", "redeem_not_configured"));
     };
     let Some(redeem) = unit.redeem.as_ref() else {
@@ -347,7 +347,7 @@ pub(crate) async fn execute(
     let Ok(at) = delegated::now() else {
         return Ok(finish("failed", "clock_invalid"));
     };
-    if let Err(code) = refresh::renew_if_due(&unit, home, at).await {
+    if let Err(code) = refresh::renew_if_due(unit, home, at).await {
         return Ok(finish("failed", credential_code(code)));
     }
     let mut context = match delegated::now()
