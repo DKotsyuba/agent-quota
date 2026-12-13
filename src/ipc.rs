@@ -100,67 +100,9 @@ pub(crate) struct Request {
     pub peer_uid: Option<u32>,
 }
 
-impl Request {
-    /// True when none of the redemption-only fields is present.
-    fn plain(&self) -> bool {
-        self.account.is_none()
-            && self.credit_id.is_none()
-            && self.request_id.is_none()
-            && self.outcome.is_none()
-            && self.unprioritized()
-    }
-
-    /// True when none of the priority-only fields is present.
-    fn unprioritized(&self) -> bool {
-        self.provider.is_none()
-            && self.multiplier.is_none()
-            && self.excluded.is_none()
-            && self.expiry.is_none()
-            && self.reason.is_none()
-            && self.expected_revision.is_none()
-            && self.limit.is_none()
-            && self.before.is_none()
-            && self.unplanned()
-    }
-
-    /// True when none of the plan-only fields is present.
-    fn unplanned(&self) -> bool {
-        self.price_usd.is_none() && self.period.is_none() && self.note.is_none()
-    }
-
-    /// True when no read or ingest field is present.
-    fn unscoped(&self) -> bool {
-        self.accounts.is_empty() && self.model.is_none() && self.observation.is_none()
-    }
-
-    /// True when no priority value field is present.
-    fn unprioritized_only(&self) -> bool {
-        self.provider.is_none()
-            && self.multiplier.is_none()
-            && self.excluded.is_none()
-            && self.expiry.is_none()
-            && self.reason.is_none()
-    }
-
-    /// True when no read, ingest or redemption field other than `request_id` is present.
-    fn priority_only(&self) -> bool {
-        self.unscoped()
-            && self.account.is_none()
-            && self.credit_id.is_none()
-            && self.outcome.is_none()
-    }
-}
-
-/// Whether a borrowed identifier is short and free of control characters.
-fn short_id(value: &str) -> bool {
-    short_text(&Some(value.to_owned()))
-}
-
-/// Bounds an identifier field before the application interprets it.
-fn short_text(value: &Option<String>) -> bool {
-    value.as_ref().is_some_and(|text| {
-        !text.is_empty() && text.len() <= 128 && !text.chars().any(char::is_control)
-    })
+/// Bounds a text field without allocating or interpreting its value.
+fn bounded_text(value: &str, max_bytes: usize) -> bool {
+    !value.is_empty() && value.len() <= max_bytes && !value.chars().any(char::is_control)
 }
 
 /// Methods restricted to UIDs named by `--allow-redeem-uid`.
@@ -253,175 +195,104 @@ fn safe_error(code: &str) -> bool {
     )
 }
 
-/// Checks transport semantics; account identities remain the application's job.
+/// Validates each method's field set before application or UID-specific authorization.
 fn validate_request(request: &Request) -> Result<(), &'static str> {
     if request.version != 1 {
         return Err("unsupported_version");
     }
-    match request.method.as_str() {
-        "redeem_reset_credit"
-            if request.unscoped()
-                && request.outcome.is_none()
-                && short_text(&request.account)
-                && short_text(&request.credit_id)
-                && short_text(&request.request_id) =>
-        {
-            return Ok(());
+    let no_scope = request.accounts.is_empty() && request.model.is_none();
+    let unscoped = no_scope && request.observation.is_none();
+    let no_credit_or_outcome = request.credit_id.is_none() && request.outcome.is_none();
+    let no_redeem = no_credit_or_outcome && request.account.is_none();
+    let no_priority_values = request.multiplier.is_none()
+        && request.excluded.is_none()
+        && request.expiry.is_none()
+        && request.reason.is_none();
+    let no_priority = no_priority_values && request.provider.is_none();
+    let no_plan = request.price_usd.is_none() && request.period.is_none() && request.note.is_none();
+    let no_write_metadata = request.request_id.is_none() && request.expected_revision.is_none();
+    let no_page = request.limit.is_none() && request.before.is_none();
+    let plain = no_redeem && no_priority && no_plan && no_write_metadata && no_page;
+    let audit = unscoped && no_redeem && no_priority && no_plan;
+    let valid_page = request.limit.is_none_or(|limit| limit >= 1)
+        && request.before.is_none_or(|before| before >= 1);
+    let short = |text: Option<&str>| text.is_some_and(|text| bounded_text(text, 128));
+    let write_metadata =
+        || no_page && request.expected_revision.is_some() && short(request.request_id.as_deref());
+    let model = || {
+        request
+            .model
+            .as_deref()
+            .is_none_or(|model| bounded_text(model, 256))
+    };
+    let valid = match request.method.as_str() {
+        "status" | "scope_options" | "plan_list" | "priority_list" => plain && unscoped,
+        "snapshot" | "pace_snapshot" => {
+            plain && request.accounts.len() <= 256 && request.observation.is_none() && model()
         }
-        "redeem_status"
-            if request.unscoped()
+        "capacity" | "pace_capacity" => {
+            plain && request.accounts.is_empty() && request.observation.is_none() && model()
+        }
+        "ingest" => plain && no_scope && request.observation.is_some(),
+        "redeem_reset_credit" => {
+            unscoped
                 && request.outcome.is_none()
+                && short(request.account.as_deref())
+                && short(request.credit_id.as_deref())
+                && short(request.request_id.as_deref())
+        }
+        "redeem_status" => unscoped && no_redeem && short(request.request_id.as_deref()),
+        "redeem_claim" => {
+            unscoped
+                && no_credit_or_outcome
+                && request.request_id.is_none()
+                && short(request.account.as_deref())
+        }
+        "redeem_report" => {
+            unscoped
                 && request.account.is_none()
                 && request.credit_id.is_none()
-                && short_text(&request.request_id) =>
-        {
-            return Ok(());
-        }
-        "redeem_claim"
-            if request.unscoped()
-                && request.outcome.is_none()
-                && request.credit_id.is_none()
                 && request.request_id.is_none()
-                && short_text(&request.account) =>
-        {
-            return Ok(());
+                && request.outcome.is_some()
         }
-        "redeem_report"
-            if request.unscoped()
-                && request.account.is_none()
-                && request.credit_id.is_none()
-                && request.request_id.is_none()
-                && request.outcome.is_some() =>
-        {
-            return Ok(());
-        }
-        "redeem_reset_credit" | "redeem_status" | "redeem_claim" | "redeem_report" => {
-            return Err("invalid_request");
-        }
-        "plan_list" if request.plain() && request.unscoped() => return Ok(()),
-        "plan_audit"
-            if request.unscoped()
-                && request.priority_only()
-                && request.unprioritized_only()
-                && request.unplanned()
-                && request.limit.is_none_or(|limit| limit >= 1)
-                && request.before.is_none_or(|before| before >= 1) =>
-        {
-            return Ok(());
-        }
-        "plan_set" | "plan_clear"
-            if request.unscoped()
-                && request.credit_id.is_none()
-                && request.outcome.is_none()
-                && request.unprioritized_only()
-                && short_text(&request.account)
-                && short_text(&request.request_id)
-                && request.expected_revision.is_some()
-                && request.limit.is_none()
-                && request.before.is_none()
-                && ((request.method == "plan_clear" && request.unplanned()) || {
-                    request.method == "plan_set"
-                        && request.price_usd.is_some()
-                        && request.period.as_deref().is_some_and(short_id)
+        // Unlike priority_audit, plan_audit has always ignored optional write metadata.
+        "plan_audit" => audit && valid_page,
+        "priority_audit" => audit && valid_page && no_write_metadata,
+        "plan_set" | "plan_clear" => {
+            unscoped
+                && no_credit_or_outcome
+                && no_priority
+                && short(request.account.as_deref())
+                && write_metadata()
+                && if request.method == "plan_clear" {
+                    no_plan
+                } else {
+                    request.price_usd.is_some()
+                        && short(request.period.as_deref())
                         && request.note.as_ref().is_none_or(|note| note.len() <= 1024)
-                }) =>
-        {
-            return Ok(());
+                }
         }
-        "plan_list" | "plan_audit" | "plan_set" | "plan_clear" => {
-            return Err("invalid_request");
+        "priority_set" | "priority_clear" => {
+            unscoped
+                && no_redeem
+                && no_plan
+                && short(request.provider.as_deref())
+                && write_metadata()
+                && if request.method == "priority_clear" {
+                    no_priority_values
+                } else {
+                    short(request.expiry.as_deref())
+                        && (request.multiplier.is_some() || request.excluded.is_some())
+                        && request
+                            .reason
+                            .as_ref()
+                            .is_none_or(|reason| reason.len() <= 1024)
+                }
         }
-        "priority_list" if request.plain() && request.unscoped() => return Ok(()),
-        "priority_audit"
-            if request.priority_only()
-                && request.unplanned()
-                && request.request_id.is_none()
-                && request.provider.is_none()
-                && request.multiplier.is_none()
-                && request.excluded.is_none()
-                && request.expiry.is_none()
-                && request.reason.is_none()
-                && request.expected_revision.is_none()
-                && request.limit.is_none_or(|limit| limit >= 1)
-                && request.before.is_none_or(|before| before >= 1) =>
-        {
-            return Ok(());
-        }
-        "priority_set"
-            if request.priority_only()
-                && request.unplanned()
-                && short_text(&request.provider)
-                && short_text(&request.request_id)
-                && short_text(&request.expiry)
-                && request.expected_revision.is_some()
-                && (request.multiplier.is_some() || request.excluded.is_some())
-                && request
-                    .reason
-                    .as_ref()
-                    .is_none_or(|reason| reason.len() <= 1024)
-                && request.limit.is_none()
-                && request.before.is_none() =>
-        {
-            return Ok(());
-        }
-        "priority_clear"
-            if request.priority_only()
-                && request.unplanned()
-                && short_text(&request.provider)
-                && short_text(&request.request_id)
-                && request.expected_revision.is_some()
-                && request.multiplier.is_none()
-                && request.excluded.is_none()
-                && request.expiry.is_none()
-                && request.reason.is_none()
-                && request.limit.is_none()
-                && request.before.is_none() =>
-        {
-            return Ok(());
-        }
-        "priority_list" | "priority_audit" | "priority_set" | "priority_clear" => {
-            return Err("invalid_request");
-        }
-        _ if !request.plain() => return Err("invalid_request"),
-        _ => {}
-    }
-    match request.method.as_str() {
-        "status" | "scope_options"
-            if request.accounts.is_empty()
-                && request.model.is_none()
-                && request.observation.is_none() =>
-        {
-            Ok(())
-        }
-        "snapshot" | "pace_snapshot"
-            if request.accounts.len() <= 256
-                && request.observation.is_none()
-                && request.model.as_ref().is_none_or(|model| {
-                    !model.is_empty() && model.len() <= 256 && !model.chars().any(char::is_control)
-                }) =>
-        {
-            Ok(())
-        }
-        "capacity" | "pace_capacity"
-            if request.accounts.is_empty()
-                && request.observation.is_none()
-                && request.model.as_ref().is_none_or(|model| {
-                    !model.is_empty() && model.len() <= 256 && !model.chars().any(char::is_control)
-                }) =>
-        {
-            Ok(())
-        }
-        "ingest"
-            if request.accounts.is_empty()
-                && request.model.is_none()
-                && request.observation.is_some() =>
-        {
-            Ok(())
-        }
-        "status" | "scope_options" | "snapshot" | "capacity" | "pace_snapshot"
-        | "pace_capacity" | "ingest" => Err("invalid_request"),
-        _ => Err("unsupported_method"),
-    }
+        _ if plain => return Err("unsupported_method"),
+        _ => false,
+    };
+    valid.then_some(()).ok_or("invalid_request")
 }
 
 /// Retrieves the service identity without reading environment or credentials.
@@ -1151,6 +1022,7 @@ mod tests {
         for good in [
             serde_json::json!({"version":1,"method":"plan_list"}),
             serde_json::json!({"version":1,"method":"plan_audit","limit":10,"before":5}),
+            serde_json::json!({"version":1,"method":"plan_audit","request_id":id,"expected_revision":0}),
             serde_json::json!({"version":1,"method":"plan_set","account":"acct-a","price_usd":20.0,
                 "period":"month","expected_revision":0,"request_id":id}),
             serde_json::json!({"version":1,"method":"plan_clear","account":"acct-a",
@@ -1221,7 +1093,13 @@ mod tests {
             }
             task.await.expect("joined").expect("clean connection");
         }
-        // Field sets are exact: redemption fields are refused on other methods and vice versa.
+        // Redemption historically ignores fields owned by the priority and plan methods.
+        let compatible: Request = serde_json::from_value(serde_json::json!({
+            "version":1,"method":"redeem_claim","account":"a","provider":"ignored","price_usd":20.0
+        }))
+        .expect("request shape");
+        assert_eq!(validate_request(&compatible), Ok(()));
+        // Read scope and redemption fields remain mutually exclusive.
         for bad in [
             serde_json::json!({"version":1,"method":"snapshot","account":"a"}),
             serde_json::json!({"version":1,"method":"redeem_status","request_id":id,"accounts":["a"]}),

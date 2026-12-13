@@ -258,15 +258,25 @@ fn positive_finite(value: f64) -> bool {
     value.is_finite() && value > 0.0
 }
 
-impl QuotaConfig {
-    /// Reads a regular configuration file with a 1 MiB ceiling; errors never quote contents.
-    #[cfg(test)]
-    pub fn load(path: &Path) -> Result<Self, String> {
-        Self::load_versioned(path).map(|(config, _)| config)
+/// A validated configuration and its deduplicated collector plan for one exact file revision.
+pub(crate) struct Settings {
+    /// Parsed configuration, including accounts that are not scheduled.
+    pub(crate) config: QuotaConfig,
+    /// Canonical scheduled sources, including the union of each source's native model lanes.
+    pub(crate) sources: Vec<SourceConfig>,
+    /// SHA-256 of the bytes used to validate both views.
+    pub(crate) revision: String,
+}
+
+impl Settings {
+    /// Loads and validates one revision, retaining the plan produced by validation.
+    pub(crate) fn load(path: &Path) -> Result<Self, String> {
+        let (bytes, revision) = Self::read_versioned(path)?;
+        Self::parse(&bytes, revision)
     }
 
-    /// Reads and hashes the exact accepted bytes so callers can identify configuration changes.
-    pub fn load_versioned(path: &Path) -> Result<(Self, String), String> {
+    /// Reads a bounded regular file and hashes its exact bytes before deciding whether to parse it.
+    pub(crate) fn read_versioned(path: &Path) -> Result<(Vec<u8>, String), String> {
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK)
@@ -285,21 +295,43 @@ impl QuotaConfig {
         if bytes.len() > MAX_CONFIG_BYTES {
             return Err("config_too_large".into());
         }
-        let text = std::str::from_utf8(&bytes).map_err(|_| "config_invalid".to_owned())?;
-        let config = Self::parse(text)?;
         let digest = Sha256::digest(&bytes);
         let revision = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-        Ok((config, revision))
+        Ok((bytes, revision))
+    }
+
+    /// Validates the exact bytes that produced `revision` and builds the collection plan once.
+    pub(crate) fn parse(bytes: &[u8], revision: String) -> Result<Self, String> {
+        let text = std::str::from_utf8(bytes).map_err(|_| "config_invalid".to_owned())?;
+        let (config, sources) = QuotaConfig::parse_with_plan(text)?;
+        Ok(Self {
+            config,
+            sources,
+            revision,
+        })
+    }
+
+    /// Unique account identities that must exist in the store before publishing this plan.
+    pub(crate) fn scheduled_accounts(&self) -> BTreeSet<&AccountId> {
+        self.sources.iter().map(|source| &source.account).collect()
+    }
+}
+
+impl QuotaConfig {
+    /// Parses and validates a synthetic configuration without keeping its collection plan.
+    #[cfg(test)]
+    pub fn parse(text: &str) -> Result<Self, String> {
+        Self::parse_with_plan(text).map(|(config, _)| config)
     }
 
     /// Parses TOML without echoing parser excerpts; validates bounds and all alias bindings.
-    pub fn parse(text: &str) -> Result<Self, String> {
+    fn parse_with_plan(text: &str) -> Result<(Self, Vec<SourceConfig>), String> {
         if text.len() > MAX_CONFIG_BYTES {
             return Err("config_too_large".into());
         }
         let config: Self = toml::from_str(text).map_err(|_| "config_invalid".to_owned())?;
-        config.validate()?;
-        Ok(config)
+        let sources = config.plan()?;
+        Ok((config, sources))
     }
 
     /// The first owner-set `title` among the sources of a configured account.
@@ -329,11 +361,6 @@ impl QuotaConfig {
             .providers
             .retain(|provider, _| sources.iter().any(|source| &source.provider == provider));
         config
-    }
-
-    /// Checks numeric/resource bounds and account/source consistency without reading stores.
-    pub fn validate(&self) -> Result<(), String> {
-        self.plan().map(|_| ())
     }
 
     /// Plans one invocation per account/stable source with the union of native model lanes.
@@ -946,10 +973,10 @@ source = "provider-quota"
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.toml");
         std::fs::write(&path, fixture()).unwrap();
-        assert!(QuotaConfig::load(&path).is_ok());
+        assert!(Settings::load(&path).is_ok());
         std::fs::write(&path, vec![b' '; MAX_CONFIG_BYTES + 1]).unwrap();
-        assert!(QuotaConfig::load(&path).is_err());
-        assert!(QuotaConfig::load(directory.path()).is_err());
+        assert!(Settings::load(&path).is_err());
+        assert!(Settings::load(directory.path()).is_err());
     }
 
     #[test]

@@ -168,6 +168,17 @@ If a client splits an oversized request, equal source epoch and revision do not
 make independently evaluated replies one atomic time snapshot. The client must
 not silently combine them into a complete simultaneous ranking.
 
+For example, a model with `state_validity.at` equal to the caller's current time
+has expired even when collection coverage is complete. A model in a partial
+snapshot can still have fresh exact-account evidence. A caller that requires
+complete collection must enforce that separate condition.
+
+Use the per-account `snapshot` model row when matching a new observation to
+a failed attempt. Account-free `pace_capacity` can report a model's newest
+observation across several bindings while taking `valid_until` and the window
+details from the winning binding. Those fields cannot prove that one account
+supplied both the newest observation and the winning deadline.
+
 Requests are capped at 64 KiB for reads, 256 account IDs, and 256 bytes for a
 model name. Responses are capped at 4 MiB; the service refuses oversized views
 and retained histories over 50,000 rows per account instead of silently cutting

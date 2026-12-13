@@ -5,7 +5,7 @@
 
 use crate::{
     collector,
-    config::{ExecutionMode, QuotaConfig, SourceConfig},
+    config::{ExecutionMode, Settings, SourceConfig},
     credentials,
     quota::{
         CollectorScope, MAX_OUTPUT_MODELS, MAX_OUTPUT_WINDOWS, NormalizedQuotaSnapshot,
@@ -66,22 +66,18 @@ impl Write for ByteBudget {
 }
 
 /// Selects one canonical planned external source without resolving any credential.
-pub(crate) fn binding(
-    config: &QuotaConfig,
+pub(crate) fn binding<'a>(
+    settings: &'a Settings,
     account: &str,
     provider: &str,
     source: &str,
-) -> Result<SourceConfig, String> {
-    let mut matches = config
-        .plan()
-        .map_err(|_| "external_config_invalid")?
-        .into_iter()
-        .filter(|unit| {
-            unit.execution == ExecutionMode::External
-                && unit.account.as_str() == account
-                && unit.provider == provider
-                && unit.source().as_deref() == Some(source)
-        });
+) -> Result<&'a SourceConfig, String> {
+    let mut matches = settings.sources.iter().filter(|unit| {
+        unit.execution == ExecutionMode::External
+            && unit.account.as_str() == account
+            && unit.provider == provider
+            && unit.source().as_deref() == Some(source)
+    });
     let unit = matches.next().ok_or("external_source_unavailable")?;
     if matches.next().is_some() {
         return Err("external_source_ambiguous".into());
@@ -109,10 +105,10 @@ pub(crate) async fn probe(
     provider: &str,
     source: &str,
 ) -> Result<Value, String> {
-    let (config, revision) = QuotaConfig::load_versioned(config_path)?;
-    let unit = binding(&config, account, provider, source)?;
+    let settings = Settings::load(config_path)?;
+    let unit = binding(&settings, account, provider, source)?;
     // Only an opted-in Claude login near expiry starts its own CLI here.
-    refresh::renew_if_due(&unit, home, now()?).await?;
+    refresh::renew_if_due(unit, home, now()?).await?;
     let context = unit.context(now()?).map_err(|code| {
         if code == credentials::CREDENTIAL_EXPIRED || code == credentials::CREDENTIAL_LOGGED_OUT {
             code
@@ -131,11 +127,11 @@ pub(crate) async fn probe(
         return Err("collector_output_contains_credential".into());
     }
     let envelope = json!({
-        "version": 1, "config_revision": revision, "account": unit.account,
+        "version": 1, "config_revision": settings.revision, "account": unit.account,
         "provider": unit.provider, "source": source, "observation": observation,
     });
     // Validate on the credential-owning side too: arbitrary script fields must not cross the pipe.
-    verify(&config, &revision, envelope.clone(), now()?)?;
+    verify(&settings, envelope.clone(), now()?)?;
     Ok(envelope)
 }
 
@@ -144,12 +140,7 @@ pub(crate) async fn probe(
 /// Revision, account, provider, source and execution owner must all agree. Model membership and
 /// physical-account identity come from the broker; worker-supplied scope fields are rejected.
 /// This function performs no persistence and does not establish replay/idempotency semantics.
-pub(crate) fn verify(
-    config: &QuotaConfig,
-    revision: &str,
-    envelope: Value,
-    now: f64,
-) -> Result<Verified, String> {
+pub(crate) fn verify(settings: &Settings, envelope: Value, now: f64) -> Result<Verified, String> {
     // Reserve one byte for the newline emitted by the probe CLI.
     serde_json::to_writer(ByteBudget(MAX_ENVELOPE_BYTES - 1), &envelope)
         .map_err(|_| "external_envelope_too_large")?;
@@ -158,11 +149,11 @@ pub(crate) fn verify(
     if envelope.version != 1 {
         return Err("external_envelope_version".into());
     }
-    if envelope.config_revision != revision {
+    if envelope.config_revision != settings.revision {
         return Err("external_revision_mismatch".into());
     }
     let unit = binding(
-        config,
+        settings,
         &envelope.account,
         &envelope.provider,
         &envelope.source,
@@ -186,7 +177,7 @@ pub(crate) fn verify(
         return Err("collector_output_empty".into());
     }
     Ok(Verified {
-        runtime: unit.provider,
+        runtime: unit.provider.clone(),
         source,
         snapshot,
     })
@@ -247,7 +238,7 @@ pub(crate) fn failure_envelope(account: &str, provider: &str, source: &str, code
 
 /// Verifies a failure report: exact configured external binding and an allowlisted code.
 pub(crate) fn verify_failure(
-    config: &QuotaConfig,
+    settings: &Settings,
     envelope: Value,
 ) -> Result<VerifiedFailure, String> {
     serde_json::to_writer(ByteBudget(MAX_ENVELOPE_BYTES - 1), &envelope)
@@ -261,14 +252,14 @@ pub(crate) fn verify_failure(
         return Err("external_failure_code_invalid".into());
     }
     let unit = binding(
-        config,
+        settings,
         &envelope.account,
         &envelope.provider,
         &envelope.source,
     )?;
     Ok(VerifiedFailure {
         source: unit.source().ok_or("external_source_unavailable")?,
-        account: unit.account,
+        account: unit.account.clone(),
         code: envelope.failure.code,
     })
 }
@@ -277,7 +268,17 @@ pub(crate) fn verify_failure(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::config::QuotaConfig;
     use std::os::unix::fs::PermissionsExt;
+
+    /// Plans synthetic settings with the revision used by the fixture envelope.
+    fn planned(config: QuotaConfig) -> Settings {
+        Settings {
+            sources: config.plan().unwrap(),
+            config,
+            revision: "revision-one".into(),
+        }
+    }
 
     /// Defines a synthetic external source that never resolves host credentials.
     fn fixture() -> &'static str {
@@ -318,7 +319,7 @@ source = "provider-quota"
         config.sources.push(alias);
         let mut raw = envelope();
         raw["observation"]["windows"][0]["models"] = json!(["native-lane", "second-lane"]);
-        let verified = verify(&config, "revision-one", raw, 100.0).unwrap();
+        let verified = verify(&planned(config), raw, 100.0).unwrap();
         assert_eq!(verified.runtime, "openai");
         assert_eq!(verified.snapshot.account.as_str(), "account-one");
         assert_eq!(verified.snapshot.models.len(), 2);
@@ -331,24 +332,23 @@ source = "provider-quota"
     #[test]
     fn revision_binding_and_execution_are_fenced() {
         let mut config = QuotaConfig::parse(fixture()).unwrap();
+        let settings = planned(config.clone());
         for field in ["config_revision", "account", "provider", "source"] {
             let mut raw = envelope();
             raw[field] = json!("SYNTHETIC_UNTRUSTED_INPUT");
-            let error = verify(&config, "revision-one", raw, 100.0).err().unwrap();
+            let error = verify(&settings, raw, 100.0).err().unwrap();
             assert!(!error.contains("SYNTHETIC_UNTRUSTED_INPUT"));
         }
         config.sources[0].execution = ExecutionMode::Service;
         assert_eq!(
-            verify(&config, "revision-one", envelope(), 100.0)
-                .err()
-                .unwrap(),
+            verify(&planned(config), envelope(), 100.0).err().unwrap(),
             "external_source_unavailable"
         );
     }
 
     #[test]
     fn rejects_malformed_untrusted_empty_and_oversized_envelopes() {
-        let config = QuotaConfig::parse(fixture()).unwrap();
+        let settings = planned(QuotaConfig::parse(fixture()).unwrap());
         let mut invalid = vec![Value::Null];
         for version in [json!(0), json!(2), json!(1.5), json!("1")] {
             let mut raw = envelope();
@@ -383,15 +383,15 @@ source = "provider-quota"
         ]);
         invalid.push(raw);
         for raw in invalid {
-            assert!(verify(&config, "revision-one", raw, 100.0).is_err());
+            assert!(verify(&settings, raw, 100.0).is_err());
         }
         let mut raw = envelope();
         raw["observation"] = json!("x".repeat(MAX_ENVELOPE_BYTES));
         assert_eq!(
-            verify(&config, "revision-one", raw, 100.0).err().unwrap(),
+            verify(&settings, raw, 100.0).err().unwrap(),
             "external_envelope_too_large"
         );
-        assert!(verify(&config, "revision-one", envelope(), f64::NAN).is_err());
+        assert!(verify(&settings, envelope(), f64::NAN).is_err());
     }
 
     /// Creates private synthetic inputs and a small shell collector, using no real login or env token.
@@ -427,11 +427,11 @@ source = "provider-quota"
         )
         .await
         .unwrap();
-        let (config, revision) = QuotaConfig::load_versioned(&path).unwrap();
-        assert_eq!(raw["config_revision"], revision);
+        let settings = Settings::load(&path).unwrap();
+        assert_eq!(raw["config_revision"], settings.revision);
         assert_eq!(raw["observation"], observation());
         assert!(!raw.to_string().contains("SECRET"));
-        assert!(verify(&config, &revision, raw, 100.0).is_ok());
+        assert!(verify(&settings, raw, 100.0).is_ok());
         let error = probe(
             &path,
             directory.path(),
@@ -587,10 +587,10 @@ source = "provider-quota"
     /// allowlisted code; any other shape or text is refused.
     #[test]
     fn failure_reports_are_strict_and_allowlisted() {
-        let config = QuotaConfig::parse(fixture()).unwrap();
+        let settings = planned(QuotaConfig::parse(fixture()).unwrap());
         let report = |code: &str| failure_envelope("account-one", "openai", "provider-quota", code);
         for code in PROBE_FAILURE_CODES {
-            let verified = verify_failure(&config, report(code)).unwrap();
+            let verified = verify_failure(&settings, report(code)).unwrap();
             assert_eq!(verified.code, *code);
             assert_eq!(verified.source, "provider-quota");
             assert_eq!(verified.account.as_str(), "account-one");
@@ -601,30 +601,30 @@ source = "provider-quota"
             "credential_logged_out\nx",
             "unknown",
         ] {
-            let error = verify_failure(&config, report(code)).err().unwrap();
+            let error = verify_failure(&settings, report(code)).err().unwrap();
             assert!(!error.contains("SYNTHETIC_SECRET_CANARY"));
         }
         for field in ["account", "provider", "source"] {
             let mut raw = report("credential_logged_out");
             raw[field] = json!("SYNTHETIC_UNTRUSTED_INPUT");
-            let error = verify_failure(&config, raw).err().unwrap();
+            let error = verify_failure(&settings, raw).err().unwrap();
             assert!(!error.contains("SYNTHETIC_UNTRUSTED_INPUT"));
         }
         let mut extra = report("credential_logged_out");
         extra["failure"]["detail"] = json!("SYNTHETIC_SECRET_CANARY");
-        assert!(verify_failure(&config, extra).is_err());
+        assert!(verify_failure(&settings, extra).is_err());
         let mut extra = report("credential_logged_out");
         extra["observation"] = observation();
-        assert!(verify_failure(&config, extra).is_err());
+        assert!(verify_failure(&settings, extra).is_err());
         let mut version = report("credential_logged_out");
         version["version"] = json!(2);
         assert_eq!(
-            verify_failure(&config, version).err().unwrap(),
+            verify_failure(&settings, version).err().unwrap(),
             "external_envelope_version"
         );
         let mut internal = QuotaConfig::parse(fixture()).unwrap();
         internal.sources[0].execution = ExecutionMode::Service;
-        assert!(verify_failure(&internal, report("credential_logged_out")).is_err());
+        assert!(verify_failure(&planned(internal), report("credential_logged_out")).is_err());
     }
 
     #[tokio::test]
