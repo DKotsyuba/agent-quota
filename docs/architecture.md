@@ -4,8 +4,10 @@ The resident service owns a private SQLite database, collection schedule,
 collector failure backoff, and quota calculations. The CLI and stdio MCP
 frontend use the read methods of a versioned Unix socket API; a read never starts a
 collector or a model. The database holds account-bound physical windows,
-per-window model membership, history, durable exhaustion latches, and the
-latest banked reset and paid credit balance observations per account.
+per-window model membership, history, durable exhaustion latches, pace
+hysteresis anchors, non-secret account identity, latest probe failures, owner
+priority rules, informational plan prices, and the latest banked reset and paid
+credit balance observations per account.
 
 Configured external collectors receive a private version-1 JSON context on
 stdin. Their bounded output is validated before one SQLite transaction updates
@@ -27,13 +29,12 @@ expiry against the current clock before collecting and never writes tokens.
 Collectors normally execute as the service's OS user. An external probe and
 owner-only ingest path can be launched separately under the credential owner.
 An optional root-managed Linux launcher normally serializes those invocations;
-the owner chose automatic continuation after uncertain outcomes. Synthetic tests
-exercise the actual launcher with distinct UIDs in a network-isolated container.
-On dobi, the packaged service also ran under the user systemd manager with an
-isolated home and obtained a real Codex quota observation through its API. The
-root-managed launcher's host PAM and systemd lifecycle passed a privileged two-UID
-qualification on dobi (Ubuntu 24.04.5 LTS x86-64) with an earlier candidate of the
-same source line, not the exact release bytes. Other hosts remain unqualified.
+automatic continuation follows uncertain outcomes.
+Synthetic tests exercise the actual launcher with distinct UIDs in a
+network-isolated container. Qualification of the host PAM and systemd lifecycle
+is recorded per release in `family.toml` and the changelog (see
+[platform support and limits](setup-and-delivery.md#platform-support-and-limits));
+other hosts and macOS remain unqualified.
 
 An owner may redeem one banked reset credit through a separately authorized
 socket method (`--allow-redeem-uid`, default none). The service only records
@@ -55,11 +56,14 @@ with a credit adjustment for usable reset and paid capacity. A scored model
 row publishes its native lane and window details from the account and lane
 that supplied its best plan priority. See the [capacity API](api.md#capacity-order).
 The versioned [pace reads](api.md#pace-reads) add a quota-only order by even-use
-balance per physical window, with burn/steady/conserve states, the Claude weekly
-owner reserve and hysteresis anchors that only ingest writes. The hook reads
-that order; legacy reads keep their schemas and meanings.
+balance per physical window, with burn/steady/conserve states, an opt-in Claude
+weekly owner reserve, runtime [owner priority](api.md#owner-priority) rules, and
+hysteresis anchors that only ingest writes. `observe_only` sources are collected
+for dashboard snapshots and omitted from agent-facing capacity reads, hooks, and
+priority targets. The hook reads the pace order; legacy reads keep their schemas
+and meanings.
 A service result is a timed observation, not a reservation or an atomic promise
-about a later agent-run launch. The owner chose unknown fallback when this
+about a later agent-run launch. Quota is treated as unknown when this
 service is unavailable; native quota refusals are not sent back to this service.
 
 The socket authenticates clients by OS UID; an additional UID needs an explicit
@@ -71,12 +75,9 @@ login, release, or host qualification is performed by the application startup.
 MCP definitions remain Rust-authoritative in `src/tools/mod.rs`, with the
 reviewed export in `schemas/tools.json`. MCP text uses bounded typed views and
 embedded MiniJinja templates; machine clients use the JSON socket or CLI.
-Agent-run's client, admission, account switching and public reads have synthetic
-coverage. The source-level transition is not deployed; the Linux launcher was qualified
-on dobi only (see the dobi verification section of the integration design).
-Automatic Agent Bridge warning delivery is deferred. Existing
+Automatic Agent Bridge warning delivery is not implemented. Existing
 quota history is intentionally not imported. See
-[integration design](quota-integration.md) for the remaining scope.
+[integration design](quota-integration.md) for the product boundary.
 
 The MCP frontend reads the authenticated service version at legacy initialization
 and before tool calls, at most once per 30 seconds per frontend. A confirmed

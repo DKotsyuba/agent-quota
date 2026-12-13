@@ -82,10 +82,13 @@ paid-credit increase. These settings affect the order reported by
 `capacity` and `get_capacity`, not the pace order used by the hook. They do not
 authorize credit spending.
 
-Pace thresholds, the 10% Claude weekly owner reserve and the score formulas are
-fixed by pace policy version 1 and have no configuration keys. A source is a
-Claude subscription for the reserve when its harness is `claude-code` or its
-`auth_family` is `anthropic`; all bindings of that account share the reserve.
+Pace thresholds and score formulas are fixed by pace policy version 1 and have
+no configuration keys. The 10% Claude weekly owner reserve is opt-in per source
+with `owner_reserve = true` (default `false`), intended for subscriptions shared
+between the owner's own sessions and agents. It applies only when
+`provider = "claude"`, `owner_reserve = true`, and `observe_only = false` (not
+to GLM, OpenCode Go, or `observe_only` sources); when enabled, all bindings of
+that account share the reserve.
 
 ## Observe-only sources
 
@@ -106,23 +109,23 @@ source does share a provider name with normal sources, only the normal accounts
 decide that provider's order, reserve and priority. See [the API](api.md).
 
 ```toml
-# The owner's personal Claude Code subscription, collected as the OS user
-# agent-claude by the owner-collect launcher (docs/linux-owner-collection.md).
+# The owner's personal Claude Code subscription, collected as a dedicated
+# credential-owning OS user by the owner-collect launcher (docs/linux-owner-collection.md).
 # Shown in the dashboard with observe_only = true; never offered to agents.
 [[sources]]
 account = "owner-claude-personal"
 provider = "claude-owner"        # keep distinct from the agents' "claude"
 auth_family = "anthropic"
-credential = "native:claude-code" # OPERATOR: the login reference of agent-claude
-native_directory = "/ABSOLUTE/PATH/TO/AGENT-CLAUDE-LOGIN"   # OPERATOR: placeholder
+credential = "native:claude-code" # OPERATOR: login reference of the credential owner
+native_directory = "/ABSOLUTE/PATH/TO/CLAUDE-LOGIN"         # OPERATOR: placeholder
 observe_only = true
-execution = "external"           # the probe runs as agent-claude
+execution = "external"           # the probe runs as the credential owner
 models = [{ id = "replace-with-configured-model" }]
 
 [sources.harness]
 id = "claude-code"
 binary = "/ABSOLUTE/PATH/TO/CLAUDE"                         # OPERATOR: placeholder
-# home = "/HOME/OF/agent-claude/.claude"                    # OPERATOR: for a named login
+# home = "/HOME/OF/CREDENTIAL-OWNER/.claude"                # OPERATOR: for a named login
 # refresh_oauth = true
 
 [sources.collector]
@@ -133,7 +136,7 @@ timeout_seconds = 30
 ```
 
 The credential reference, login and harness paths are placeholders: replace
-them with the paths of the `agent-claude` account, and prepare one
+them with the paths of the credential-owning OS user, and prepare one
 `/etc/agent-quota/probes/<instance>.env` launcher instance for this source as
 described in [owner collection](linux-owner-collection.md). The service does not
 read that user's credential store.
@@ -418,4 +421,4 @@ sample is a warmup and does not imply zero consumption. The transferred
 agent-run forecast marks remaining quota at or below 10% as high risk and at or
 below 30% as medium; above that it also considers burn against the sustainable
 rate when at least one hour of evidence exists. Advice is informational and
-does not override an explicit owner choice. Automatic Bridge delivery is deferred.
+does not override an explicit owner choice. Automatic Bridge warning delivery is not implemented.
