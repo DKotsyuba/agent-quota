@@ -375,7 +375,7 @@ The ranking is agent-run's former provider capacity order, now owned by Quota:
 - `coverage.incomplete` is true when collection coverage is not `complete` or
   any eligible lane is unknown or its weighted priority overflows.
 
-[Observe-only](#pace-reads) accounts take no part in this order: a provider
+[Observe-only](configuration.md#observe-only-sources) accounts take no part in this order: a provider
 offered only by observe-only sources is absent, and a model named only by them
 is `unknown_model`. No account, pool, credential or source-command identity is
 returned. The
@@ -474,12 +474,11 @@ binds, or steady. Ties use the earliest reset, then the exact window key. The
 binding rule reads the hysteresis anchors and never writes them. An
 [owner priority](#owner-priority) factor multiplies the binding window's score
 and remains the explicit way to use a binding whose weekly burn is held by a
-longer steady window. Accounts of
-a Claude provider subscription
-carry `reserve`: the fresh shared `seven_day` counter (`weekly_all`) must exceed
-10%. At or below it every Claude binding of that account is `blocked` with
-`owner_reserve`; without a fresh counter it is `blocked` with
-`owner_reserve_unverified`. Shared Claude weekly pace uses a 90 pp allowance
+longer steady window. Claude accounts that opt in with `owner_reserve = true`
+(`provider = "claude"`, not `observe_only`; off by default) carry `reserve`: the
+fresh shared `seven_day` counter (`weekly_all`) must exceed 10%. At or below it
+every Claude binding of that account is `blocked` with `owner_reserve`; without
+a fresh counter it is `blocked` with `owner_reserve_unverified`. Shared Claude weekly pace uses a 90 pp allowance
 and max(raw balance − 10, 0) as its effective balance. A model window is
 capped by the lowest fresh usable balance among its shared windows of the
 same period and account. `remaining_percent` reports the raw balance,
@@ -1036,8 +1035,8 @@ The current storage logic, inherited from agent-run, does not provide an
 idempotent external receipt or a general out-of-order observation fence. An
 operator scheduling external probes must prevent overlapping normal invocations
 for the same physical account and its sources through the ingest response. The
-optional launcher serializes invocations, but the owner chose automatic
-continuation after an interrupted probe or an unknown ingest outcome: an earlier
+optional launcher serializes invocations, but automatic
+continuation follows an interrupted probe or an unknown ingest outcome: an earlier
 operation may still finish later. Different sources for one physical window also
 need ordered scheduling: an old zero arriving after a newer positive observation
 can re-establish a latch.
@@ -1047,4 +1046,4 @@ read another user's login. An optional [Linux launcher example](linux-owner-coll
 is provided for a root-managed scheduler; it is not installed or enabled by
 Quota. The operator must arrange its trusted configuration, private worker home,
 and separate execution identities. The synthetic tests in this repository do not qualify the real cross-UID path;
-it was qualified separately on dobi (see the Linux launcher document). macOS is unqualified.
+host qualification is recorded in `family.toml` and the changelog. macOS is unqualified.
