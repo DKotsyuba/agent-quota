@@ -62,6 +62,9 @@ fn endpoint_with_status(
 }
 
 /// Serves sequential fixture responses from one origin and records their requests.
+///
+/// The response is written in one call. A client that stops reading after a non-2xx status
+/// line may reset the connection; that write error is tolerated, any other one panics.
 fn endpoints(
     responses: Vec<(&'static str, &'static str)>,
 ) -> (String, std::thread::JoinHandle<String>) {
@@ -92,7 +95,23 @@ fn endpoints(
             assert!(count > 0 && bytes.len() < 65_536);
             bytes.extend_from_slice(&chunk[..count]);
         }
-        write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+        let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+        // `curl --fail` (and a malformed status line) ends the exchange once the status is known,
+        // so the client may reset the socket while the response is still being written. That is
+        // expected only for a non-2xx status; the collector's exit code still proves it got the
+        // status. Any other write error, or any error for a 2xx response, still fails the test.
+        if let Err(error) = stream.write_all(response.as_bytes()) {
+            assert!(
+                !status.starts_with('2')
+                    && matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::ConnectionAborted
+                    ),
+                "unexpected fixture write error for {status}: {error}"
+            );
+        }
         String::from_utf8(bytes).unwrap()
     }).collect::<Vec<_>>().join("\n")
     });
