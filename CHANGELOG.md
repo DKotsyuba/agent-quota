@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.5.6
+
+### Fixed
+
+- After a Claude usage HTTP 429, the Linux owner launcher skips scheduled
+  probes for that provider and account for about 15 minutes, then 30 minutes
+  on a repeat 429, up to 60 minutes. The five-minute timer and other accounts
+  keep their existing schedules.
+
 ## 0.5.5
 
 ### Fixed

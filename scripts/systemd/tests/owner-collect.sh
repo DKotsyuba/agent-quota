@@ -108,7 +108,7 @@ run_as() {
 }
 
 # The root launcher owns fd 9; neither child is allowed to inherit it.
-exec 9<"$fixture/lock"
+take_lock "$lock_directory"
 collect
 [[ ! -e $fixture/injected ]]
 found=0
@@ -132,7 +132,7 @@ for diagnostic in 'synthetic-private-diagnostic' 'quota probe: SYNTHETIC_SECRET_
     'quota probe: claude_usage_response_invalid'; do
     printf '%s\n' "$diagnostic" > "$fixture/probe-fail"
     rm -f "$fixture/failure-args"
-    if collect 2>"$fixture/error"; then
+    if collect scheduled 2>"$fixture/error"; then
         printf '%s\n' 'late probe failure was accepted' >&2
         exit 1
     fi
@@ -202,6 +202,87 @@ fi
 rm "$fixture/ingest-fail"
 collect
 [[ $(/usr/bin/wc -l < "$fixture/ingest-calls") -eq 2 ]]
+
+# Timer invocations share state but not shell variables. Drive the wall clock
+# directly so no test sleeps or relies on which jitter value is drawn.
+AQ_SOURCE=claude-oauth-usage
+test_now=1700000000
+cooldown_now() {
+    printf '%s\n' "$test_now"
+}
+cooldown=$(cooldown_path)
+rate_limited() {
+    local expected_stage=$1 seconds=$2 actual_stage due
+    printf '%s\n' 'quota probe: claude_usage_rate_limited' > "$fixture/probe-fail"
+    if (collect scheduled) 2>"$fixture/error"; then
+        printf '%s\n' '429 probe was accepted' >&2
+        exit 1
+    fi
+    [[ $(<"$fixture/error") == 'quota owner collection: probe failed: claude_usage_rate_limited' ]]
+    [[ $(/usr/bin/tail -n 1 "$fixture/failure-args") == claude_usage_rate_limited ]]
+    read -r actual_stage due < "$cooldown"
+    (( actual_stage == expected_stage && due - test_now >= seconds - 30 && due - test_now <= seconds ))
+}
+
+rate_limited 1 900
+first_record=$(<"$cooldown")
+first_due=${first_record#* }
+[[ $(/usr/bin/stat -c '%a' "$cooldown") == 600 ]]
+for test_now in "$((test_now + 300))" "$((test_now + 600))" "$((first_due - 1))"; do
+    rm -f "$fixture/probe-args" "$fixture/failure-calls" "$fixture/ingest-calls"
+    (collect scheduled) 2>"$fixture/error"
+    [[ $(<"$fixture/error") == 'quota owner collection: Claude usage cooldown active' ]]
+    [[ ! -e $fixture/probe-args && ! -e $fixture/failure-calls && ! -e $fixture/ingest-calls ]]
+    [[ $(<"$cooldown") == "$first_record" ]]
+done
+
+# Either identity field changing yields an independent schedule and result.
+rm "$fixture/probe-fail"
+(AQ_ACCOUNT="$AQ_ACCOUNT/another"; collect scheduled)
+(AQ_PROVIDER="$AQ_PROVIDER/another"; collect scheduled)
+[[ $(/usr/bin/wc -l < "$fixture/ingest-calls") -eq 2 && $(<"$cooldown") == "$first_record" ]]
+[[ ! -e $fixture/injected ]]
+
+test_now=$first_due
+printf '%s\n' 'quota probe: claude_usage_auth_rejected' > "$fixture/probe-fail"
+if (collect scheduled) 2>"$fixture/error"; then exit 1; fi
+[[ $(<"$fixture/error") == 'quota owner collection: probe failed: claude_usage_auth_rejected' ]]
+[[ $(<"$cooldown") == "$first_record" ]]
+rate_limited 2 1800
+for stage in 3 3; do
+    read -r _ test_now < "$cooldown"
+    rate_limited "$stage" 3600
+done
+
+# A failed ingest leaves the streak intact. A successful scheduled ingest clears it.
+read -r _ test_now < "$cooldown"
+rm "$fixture/probe-fail"
+: > "$fixture/ingest-fail"
+if (collect scheduled) 2>"$fixture/error"; then exit 1; fi
+[[ -f $cooldown ]]
+rm "$fixture/ingest-fail"
+(collect scheduled)
+[[ ! -e $cooldown ]]
+rate_limited 1 900
+
+# The post-redeem collection still runs during a timer cooldown.
+rm "$fixture/probe-fail"
+(collect)
+[[ ! -e $cooldown ]]
+
+# Malformed, stale, and implausibly future records cannot defer the probe or
+# carry forward their stage. A symlink must neither defer collection nor be written through.
+for record in '3 01700000100' '3 1700000100 extra' \
+    "3 $((test_now - 3601))" "3 $((test_now + 3601))"; do
+    printf '%s\n' "$record" > "$cooldown"
+    chmod 600 "$cooldown"
+    rate_limited 1 900
+done
+mv "$cooldown" "$fixture/symlink-target"
+printf '3 %s\n' "$((test_now + 1800))" > "$fixture/symlink-target"
+ln -s "$fixture/symlink-target" "$cooldown"
+rate_limited 1 900
+[[ ! -L $cooldown && $(<"$fixture/symlink-target") == "3 $((test_now + 1800))" ]]
 exec 9<&-
 
 # A second invocation cannot take the host lock until the first releases it.

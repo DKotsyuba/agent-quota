@@ -8,6 +8,7 @@ export LC_ALL=C
 
 # The unit supplies this fixed root-owned directory via StateDirectory=.
 lock_directory=/var/lib/agent-quota-owner-collect
+claude_cooldown_delays=(0 900 1800 3600)
 max_observation=2097152
 # Redemption claims and outcomes are single short JSON lines.
 max_message=4096
@@ -135,10 +136,72 @@ report_failure() {
         9<&- >/dev/null 2>&1 || :
 }
 
+# Hash the two identity fields with unambiguous boundaries before using them in a path.
+cooldown_path() {
+    local digest
+    digest=$(printf '%s\0%s\0' "$AQ_PROVIDER" "$AQ_ACCOUNT" | /usr/bin/sha256sum) || return 1
+    printf '%s/claude-cooldown-%s\n' "$lock_directory" "${digest%% *}"
+}
+
+cooldown_now() {
+    printf '%(%s)T\n' -1
+}
+
+# Read only a small private regular file under the already validated, locked directory.
+read_cooldown() {
+    local file=$1 owner mode links size record
+    [[ -f $file && ! -L $file ]] || return 1
+    read -r owner mode links size < <(/usr/bin/stat -c '%u %a %h %s' -- "$file") || return 1
+    [[ $owner == "$EUID" && $links == 1 ]] && private_mode "$mode" && (( size <= 14 )) || return 1
+    # EOF must precede any NUL. Require one complete record and bounded decimal fields.
+    if IFS= read -r -d '' record < "$file"; then
+        return 1
+    fi
+    [[ $record =~ ^[123]\ [1-9][0-9]{0,10}$'\n'$ ]] || return 1
+    printf '%s' "$record"
+}
+
+# Called under the directory lock. A fixed staging name bounds leftovers after interruption.
+write_cooldown() {
+    local file=$1 temporary=$1.tmp stage=$2 now=$3 delay
+    # Small downward jitter keeps all three delays within their nominal bounds.
+    delay=$(( claude_cooldown_delays[stage] - RANDOM % 31 ))
+    /usr/bin/rm -f -- "$temporary" &&
+        printf '%s %s\n' "$stage" "$((now + delay))" > "$temporary" &&
+        /usr/bin/chmod 0600 -- "$temporary" &&
+        /usr/bin/mv -fT -- "$temporary" "$file"
+}
+
+clear_cooldown() {
+    if ! /usr/bin/rm -f -- "$1" 2>/dev/null; then
+        printf '%s\n' 'quota owner collection: Claude usage cooldown clear failed' >&2
+    fi
+}
+
 # Capture a complete probe before submitting it; no credential or envelope is logged.
-# The diagnostic uses only pipes, so interruption leaves no files.
+# Only scheduled Claude usage collection consults or advances the cooldown.
 collect() {
-    local observation code
+    local observation code mode=${1:-} cooldown='' stage=0 due now
+    if [[ $AQ_SOURCE == claude-oauth-usage ]]; then
+        cooldown=$(cooldown_path 2>/dev/null) || cooldown=''
+    fi
+    if [[ $mode == scheduled && ( -e $cooldown || -L $cooldown ) ]]; then
+        now=$(cooldown_now)
+        if read -r stage due < <(read_cooldown "$cooldown" 2>/dev/null); then
+            # Discard implausible future deadlines and streaks over an hour past due.
+            if (( due - now > claude_cooldown_delays[stage] || now - due > 3600 )); then
+                stage=0
+            elif (( due > now )); then
+                printf '%s\n' 'quota owner collection: Claude usage cooldown active' >&2
+                return 0
+            fi
+        else
+            stage=0
+        fi
+        if (( stage == 0 )); then
+            clear_cooldown "$cooldown"
+        fi
+    fi
     if ! observation=$(
         {
             # FD 3 sends observation stdout past the inner diagnostic capture.
@@ -161,6 +224,14 @@ collect() {
         if (( ${#observation} < max_observation )); then
             code=$(probe_code "${observation##*$'\n'}")
         fi
+        if [[ $mode == scheduled && -n $cooldown && $code == claude_usage_rate_limited ]]; then
+            if (( stage < 3 )); then
+                (( stage += 1 ))
+            fi
+            if ! write_cooldown "$cooldown" "$stage" "$(cooldown_now)" 2>/dev/null; then
+                printf '%s\n' 'quota owner collection: Claude usage cooldown write failed' >&2
+            fi
+        fi
         [[ -z $code ]] || report_failure "$code"
         printf '%s\n' "quota owner collection: probe failed${code:+: $code}" >&2
         return 1
@@ -172,6 +243,9 @@ collect() {
     } 2>/dev/null; then
         printf '%s\n' 'quota owner collection: ingest failed or outcome unknown' >&2
         return 1
+    fi
+    if [[ -e $cooldown || -L $cooldown ]]; then
+        clear_cooldown "$cooldown"
     fi
 }
 
@@ -293,7 +367,7 @@ run() {
         return "$result"
     fi
     take_lock "$lock_directory" || return 1
-    collect
+    collect scheduled
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then

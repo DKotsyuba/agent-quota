@@ -61,6 +61,23 @@ diagnostics in a timer, deploy the matching binary and its exported
 `collectors/claude.sh` and `systemd/agent-quota-owner-collect.sh` to the configured
 locations. The next normal timer run reports the result without logging the response.
 
+When a scheduled `claude-oauth-usage` probe reports `claude_usage_rate_limited`
+(HTTP 429), the launcher reports that failure and records when this provider and
+account can probe again. The cooldown is about 15 minutes after the first 429,
+30 minutes after the second, and at most 60 minutes after further 429s, with up
+to 30 seconds subtracted as jitter. The existing five-minute timer resumes
+probing on its first run at or after the deadline. Earlier runs log
+`quota owner collection: Claude usage cooldown active` and exit successfully
+before probing, reading credentials or submitting anything to the service.
+Manually starting the same systemd collection unit observes the same cooldown,
+and automatic OAuth renewal waits for the next eligible probe.
+The last reported failure stays visible according to the existing service rules.
+The launcher updates the private cooldown file under the shared lock. It clears
+the file after a successful ingest and discards malformed records, implausible
+future deadlines and records over an hour past due. Other accounts and failure
+codes follow their regular schedules. Redemption and its follow-up probe can
+still run during a cooldown.
+
 For a Claude login, `refresh_oauth = true` in the source's `[sources.harness]`
 lets the probe renew a token near expiry through one isolated print-mode turn of
 the configured Claude CLI (see

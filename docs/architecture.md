@@ -32,6 +32,10 @@ Collectors normally execute as the service's OS user. An external probe and
 owner-only ingest path can be launched separately under the credential owner.
 An optional root-managed Linux launcher normally serializes those invocations;
 automatic continuation follows uncertain outcomes.
+The launcher backs off scheduled Claude usage probes after HTTP 429 using
+private cooldown state for each provider and account. The timer keeps its
+normal cadence and skips that probe until it is due again. See
+[Linux credential-owner collection](linux-owner-collection.md).
 Synthetic tests exercise the actual launcher with distinct UIDs in a
 network-isolated container. Qualification of the host PAM and systemd lifecycle
 is recorded per release in `family.toml` and the changelog (see
