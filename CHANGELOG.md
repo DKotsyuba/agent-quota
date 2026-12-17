@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Fixed
+
+- Claude OAuth renewal no longer refuses Claude Code releases after 2.1.322.
+  Instead of an exact version pin, Quota accepts an official version line of at
+  least 2.1.322, including later major versions. Its bounded, isolated `--help`
+  probe must list each of the ten options used by the renewal turn as an option
+  entry under its exact name. Both probes run before the allowance is charged.
+  A refused CLI still reports `credential_refresh_unsupported_host` and starts no
+  turn. Older and malformed versions are refused, as are help texts with missing
+  or similar-looking options or options named only in descriptions.
+
 ## 0.5.4
 
 ### Fixed

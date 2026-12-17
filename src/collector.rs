@@ -185,8 +185,15 @@ pub(crate) enum HelperError {
 /// Runs a prepared argument-only helper in its own process group.
 ///
 /// Stdin and stderr are null. Only an explicitly requested, bounded stdout is returned.
+/// A requested stdout is drained while the helper runs, so output larger than the
+/// pipe capacity cannot block the helper; output above `output_limit` fails at once.
 /// Hold the waitable leader PID until cleanup to fence group reuse and reach surviving
 /// group members even after the leader exits.
+///
+/// Returns [`HelperError::Failed`] for spawn failure, nonzero exit, oversized or
+/// unreadable stdout, or the `timeout` deadline, and
+/// [`HelperError::CleanupUnconfirmed`] when the process group cannot be proven stopped
+/// or stdout stays open past the deadline after confirmed cleanup.
 pub(crate) async fn run_helper(
     mut command: tokio::process::Command,
     timeout: Duration,
@@ -213,19 +220,36 @@ pub(crate) async fn run_helper(
         armed: true,
     };
     let deadline = tokio::time::Instant::now() + timeout;
+    let stdout = child.stdout.take();
+    let read = async move {
+        match (output_limit, stdout) {
+            (Some(limit), Some(stdout)) => bounded_read(stdout, limit)
+                .await
+                .map_err(|_| HelperError::Failed),
+            (None, _) => Ok(Vec::new()),
+            _ => Err(HelperError::Failed),
+        }
+    };
+    tokio::pin!(read);
     let mut tick = tokio::time::interval(Duration::from_millis(25));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let exited = loop {
+    let mut output = None;
+    // Drain stdout alongside exit polling: a full pipe would otherwise block the
+    // helper until the deadline. The leader stays unreaped until cleanup.
+    let outcome = loop {
         if !guard.owner.child_running() {
-            break true;
+            break Ok(());
         }
-        if tokio::time::timeout_at(deadline, tick.tick())
-            .await
-            .is_err()
-        {
-            break false;
+        tokio::select! {
+            result = &mut read, if output.is_none() => match result {
+                Ok(bytes) => output = Some(bytes),
+                Err(error) => break Err(error),
+            },
+            ticked = tokio::time::timeout_at(deadline, tick.tick()) => match ticked {
+                Ok(_) => guard.owner.refresh(),
+                Err(_) => break Err(HelperError::Failed),
+            },
         }
-        guard.owner.refresh();
     };
     let cleanup = guard.owner.cleanup(Duration::from_millis(250)).await;
     guard.armed = false;
@@ -236,18 +260,16 @@ pub(crate) async fn run_helper(
     if !cleanup.is_ok_and(|proof| proof.confirmed) {
         return Err(HelperError::CleanupUnconfirmed);
     }
-    if !exited || !status.success() {
+    outcome?;
+    if !status.success() {
         return Err(HelperError::Failed);
     }
-    match (output_limit, child.stdout.take()) {
-        (Some(limit), Some(stdout)) => {
-            tokio::time::timeout_at(deadline, bounded_read(stdout, limit))
-                .await
-                .map_err(|_| HelperError::CleanupUnconfirmed)?
-                .map_err(|_| HelperError::Failed)
-        }
-        (None, _) => Ok(Vec::new()),
-        _ => Err(HelperError::Failed),
+    match output {
+        Some(output) => Ok(output),
+        // Cleanup closed every observed writer, so only the remaining bytes and EOF are due.
+        None => tokio::time::timeout_at(deadline, read)
+            .await
+            .map_err(|_| HelperError::CleanupUnconfirmed)?,
     }
 }
 
@@ -472,6 +494,39 @@ mod tests {
             bounded_read(&[b'x'; 65][..], 64).await.unwrap_err(),
             "collector_output_too_large"
         );
+    }
+
+    /// Helper stdout larger than any default pipe capacity (64 KiB on Linux) is drained
+    /// while the helper runs; reading only after exit would block it until the deadline.
+    #[tokio::test]
+    async fn helper_stdout_beyond_pipe_capacity_is_drained_and_bounded() {
+        const SIZE: usize = 256 * 1024;
+        let helper = || {
+            let mut command = tokio::process::Command::new("/bin/sh");
+            command.args(["-c", "exec head -c 262144 /dev/zero"]);
+            command
+        };
+        let deadline = Duration::from_secs(5);
+        let output = tokio::time::timeout(
+            Duration::from_secs(12),
+            run_helper(helper(), deadline, Some(SIZE)),
+        )
+        .await
+        .expect("helper must obey its deadline")
+        .expect("large helper output within the limit must succeed");
+        assert_eq!(output.len(), SIZE);
+        assert!(output.iter().all(|byte| *byte == 0));
+        // One byte over the ceiling fails without waiting for the deadline.
+        let started = std::time::Instant::now();
+        let error = tokio::time::timeout(
+            Duration::from_secs(12),
+            run_helper(helper(), deadline, Some(SIZE - 1)),
+        )
+        .await
+        .expect("helper must obey its deadline")
+        .unwrap_err();
+        assert_eq!(error, HelperError::Failed);
+        assert!(started.elapsed() < deadline);
     }
 
     #[tokio::test]

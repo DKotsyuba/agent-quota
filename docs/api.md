@@ -281,7 +281,8 @@ it. `code` is one of `credential_unavailable`, `credential_expired`,
 `credential_logged_out` (the provider ended the login: only a new login helps),
 `credential_refresh_failed`, `credential_refresh_limited`,
 `credential_refresh_unsupported_host` (also with the suffix
-` (credential_refresh_policy_cache_unknown)`), `credential_refresh_cleanup_unconfirmed`,
+` (credential_refresh_policy_cache_unknown)`; it also covers an incompatible Claude CLI),
+`credential_refresh_cleanup_unconfirmed`,
 `external_probe_failed`, `external_config_invalid`, `external_source_unavailable`,
 `collector_output_invalid`, `collector_output_empty`, and
 `collector_output_contains_credential`. The bundled Claude collector also reports

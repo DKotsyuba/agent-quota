@@ -8,6 +8,37 @@ use std::{os::unix::fs::PermissionsExt, path::PathBuf};
 /// Fixed collection time; expiries in fixtures are relative to it.
 const AT: f64 = 1_000_000.0;
 
+/// Synthetic `claude --help` in the commander layout of Claude Code 2.1.x. It lists
+/// every required option once; `--mcp-config` also appears in a description.
+const HELP: &str = "\
+Usage: claude [options] [command] [prompt]
+
+Claude Code - starts an interactive session by default, use -p/--print for
+non-interactive output
+
+Arguments:
+  prompt                                            Your prompt
+
+Options:
+  -d, --debug [filter]                              Enable debug mode
+  -p, --print                                       Print response and exit (useful for pipes). Note: The workspace
+                                                    trust dialog is skipped when Claude is run with the -p mode.
+  --mcp-config <configs...>                         Load MCP servers from JSON files or strings
+  --strict-mcp-config                               Only use MCP servers from --mcp-config
+  --system-prompt <prompt>                          System prompt to use for the session
+  --model <model>                                   Model for the current session
+  --tools <tools...>                                Specify the list of available tools from the built-in set
+  --no-session-persistence                          Disable session persistence
+  --disable-slash-commands                          Disable all skills
+  --setting-sources <sources>                       Comma-separated list of setting sources to load
+  --settings <file-or-json>                         Path to a settings JSON file or a JSON string
+  -v, --version                                     Output the version number
+  -h, --help                                        Display help for command
+
+Commands:
+  mcp                                               Configure and manage MCP servers
+";
+
 /// Synthetic login, private home and mock CLI; no real login, CLI or network is used.
 struct Fixture {
     _directory: tempfile::TempDir,
@@ -34,12 +65,23 @@ impl Fixture {
             r#"#!/bin/sh
 root='{root}'
 if [ "$1" = --version ]; then
-    [ -z "${{CLAUDE_CONFIG_DIR+x}}" ] || exit 1
+    [ -z "${{CLAUDE_CONFIG_DIR+x}}" ] && [ "$#" -eq 1 ] || exit 1
     printf '%s\n' version >> "$root/version-calls"
     if [ -f "$root/cache-during-version" ]; then
         cat "$root/cache-during-version" > "$root/claude-config/remote-settings.json"
     fi
     cat "$root/version"
+    exit 0
+fi
+if [ "$1" = --help ]; then
+    [ -z "${{CLAUDE_CONFIG_DIR+x}}" ] && [ "$#" -eq 1 ] || exit 1
+    printf '%s\n' help >> "$root/help-calls"
+    case "$(cat "$root/help-mode" 2>/dev/null)" in
+    hang) printf '%s\n' "$$" > "$root/help-leader"; exec sleep 30 ;;
+    fail) cat "$root/help"; exit 1 ;;
+    orphan) sleep 15 >/dev/null 2>&1 & printf '%s\n' "$!" > "$root/help-descendant" ;;
+    esac
+    cat "$root/help"
     exit 0
 fi
 printf '%s|%s|%s\n' "${{CLAUDE_CONFIG_DIR:-}}" "${{CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:-}}" "$(pwd)" >> "$root/calls"
@@ -81,6 +123,7 @@ exit 0
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::write(root.join("mode"), "noop").unwrap();
         std::fs::write(root.join("version"), "2.1.322 (Claude Code)\n").unwrap();
+        std::fs::write(root.join("help"), HELP).unwrap();
         let config = format!(
             r#"
 [[sources]]
@@ -593,25 +636,280 @@ async fn qualification_is_fenced_and_print_turn_uses_its_later_timestamp() {
     assert!(!ledger.pending);
 }
 
+impl Fixture {
+    /// Asserts that a refused qualification started no turn and left the allowance unused.
+    fn assert_no_turn_or_charge(&self, case: &str) {
+        assert!(self.calls().is_empty(), "{case}");
+        let ledger = Ledger::load(&Store::open(&self.login).unwrap()).unwrap();
+        assert!(ledger.attempts.is_empty(), "{case}");
+        assert!(!ledger.pending, "{case}");
+    }
+
+    /// Number of `--help` probes the mock CLI has answered.
+    fn help_calls(&self) -> usize {
+        std::fs::read_to_string(self.root.join("help-calls")).map_or(0, |text| text.lines().count())
+    }
+}
+
+/// The reviewed release, releases observed since, and plausible later releases,
+/// including new major versions, qualify when their help lists the required options.
 #[tokio::test]
-async fn refuses_cli_versions_outside_the_pinned_profile() {
-    let fixture = Fixture::new(true);
-    fixture.store(-1, true);
-    for version in ["2.1.321", "2.1.323", "2.1.322-dev", "unexpected"] {
+async fn compatible_cli_versions_qualify_for_one_turn() {
+    for version in [
+        "2.1.322", "2.1.339", "2.1.345", "2.1.1000", "2.2.0", "2.10.0", "3.0.0", "10.0.0",
+    ] {
+        let fixture = Fixture::new(true);
+        fixture.store(-1, true);
+        fixture.mode("renew", 28_800);
         std::fs::write(
             fixture.root.join("version"),
             format!("{version} (Claude Code)\n"),
         )
         .unwrap();
+        assert_eq!(fixture.renew().await, Ok(Renewal::Renewed), "{version}");
+        assert_eq!(fixture.help_calls(), 1, "{version}");
+        assert_eq!(fixture.calls().len(), 1, "{version}");
+    }
+}
+
+#[tokio::test]
+async fn incompatible_or_malformed_cli_versions_refuse_before_any_turn() {
+    let fixture = Fixture::new(true);
+    fixture.store(-1, true);
+    for output in [
+        "2.1.321 (Claude Code)",
+        "2.0.999 (Claude Code)",
+        "1.99.999 (Claude Code)",
+        "0.0.0 (Claude Code)",
+        "3.0.0-beta.1 (Claude Code)",
+        "03.0.0 (Claude Code)",
+        "4294967296.0.0 (Claude Code)",
+        "3.0.0 (Claude Code) extra",
+        "2.1.322-dev (Claude Code)",
+        "2.1.345-beta.1 (Claude Code)",
+        "02.1.345 (Claude Code)",
+        "2.01.345 (Claude Code)",
+        "2.1.0345 (Claude Code)",
+        "+2.1.345 (Claude Code)",
+        "v2.1.345 (Claude Code)",
+        "2.1 (Claude Code)",
+        "2.1.345.1 (Claude Code)",
+        "2.1. (Claude Code)",
+        "2.1.99999999999 (Claude Code)",
+        "2.1.345  (Claude Code)",
+        "2.1.345",
+        "2.1.345 (Claude)",
+        "2.1.345 (Claude Code) extra",
+        "2.1.345 (Claude Code)\n2.1.345 (Claude Code)",
+        "unexpected",
+        "",
+    ] {
+        std::fs::write(fixture.root.join("version"), format!("{output}\n")).unwrap();
         assert_eq!(
             fixture.renew().await,
-            Err(CREDENTIAL_REFRESH_UNSUPPORTED_HOST)
+            Err(CREDENTIAL_REFRESH_UNSUPPORTED_HOST),
+            "{output:?}"
         );
+        fixture.assert_no_turn_or_charge(output);
     }
-    assert!(fixture.calls().is_empty());
-    let ledger = Ledger::load(&Store::open(&fixture.login).unwrap()).unwrap();
-    assert!(ledger.attempts.is_empty());
-    assert!(!ledger.pending);
+    std::fs::write(fixture.root.join("version"), [0xff, b'\n']).unwrap();
+    assert_eq!(
+        fixture.renew().await,
+        Err(CREDENTIAL_REFRESH_UNSUPPORTED_HOST)
+    );
+    fixture.assert_no_turn_or_charge("non-UTF-8 version");
+    // A version refusal ends qualification before the help probe.
+    assert_eq!(fixture.help_calls(), 0);
+}
+
+/// The help probe must list each option of the print turn under its exact name.
+#[tokio::test]
+async fn missing_lookalike_or_invalid_help_options_refuse_before_any_turn() {
+    let fixture = Fixture::new(true);
+    fixture.store(-1, true);
+    let mut cases: Vec<(String, Vec<u8>)> = Vec::new();
+    for option in profile::REQUIRED_OPTIONS {
+        let entry = |line: &&str| {
+            let line = line.trim_start();
+            line.starts_with(&format!("{option} ")) || line.starts_with(&format!("{option},"))
+        };
+        let help: Vec<&str> = HELP.lines().filter(|line| !entry(line)).collect();
+        assert_eq!(help.len() + 1, HELP.lines().count(), "{option}");
+        cases.push((format!("missing {option}"), help.join("\n").into_bytes()));
+    }
+    for (from, to) in [
+        ("  -p, --print", "  -P, --print"),
+        ("  -p, --print", "  -pp, --print"),
+        ("  --model <model>", "  --model-name <model>"),
+        ("  --model <model>", "  --models <model>"),
+        ("  --tools <tools...>", "  --toolset <tools...>"),
+        ("  --strict-mcp-config", "  --strict-mcp-configs"),
+        (
+            "  --mcp-config <configs...>",
+            "  --mcp-configs <configs...>",
+        ),
+        ("  --no-session-persistence", "  --session-persistence"),
+        ("  --disable-slash-commands", "  --disable-slash-command"),
+        (
+            "  --setting-sources <sources>",
+            "  --setting-source <sources>",
+        ),
+        (
+            "  --settings <file-or-json>",
+            "  --settingsx <file-or-json>",
+        ),
+        (
+            "  --system-prompt <prompt>",
+            "  --system-prompt-file <prompt>",
+        ),
+        // Named in free text rather than as an option entry.
+        ("  --tools <tools...>", "  tools: --tools"),
+    ] {
+        let help = HELP.replacen(from, to, 1);
+        assert_ne!(help, HELP, "{to}");
+        cases.push((format!("lookalike {to}"), help.into_bytes()));
+    }
+    // Mentioned only in another option's description.
+    let help = HELP
+        .replacen("  --model <model>", "  --fallback <name>", 1)
+        .replacen("Model for the current session", "Like --model", 1);
+    assert!(!help.contains("Model for"));
+    cases.push(("description mention".into(), help.into_bytes()));
+    // A wrapped description line, aligned under the description column, can begin
+    // with an option name; it is not an entry.
+    let wrapped = format!(
+        "sources to load, or\n{:52}--settings <file-or-json> only\n",
+        ""
+    );
+    let help = HELP
+        .replacen(
+            "  --settings <file-or-json>",
+            "  --config <file-or-json>",
+            1,
+        )
+        .replacen("sources to load\n", &wrapped, 1);
+    assert!(help.contains(&wrapped));
+    assert!(!help.lines().any(|line| line.starts_with("  --settings ")));
+    cases.push(("wrapped description mention".into(), help.into_bytes()));
+    let mut oversized = HELP.as_bytes().to_vec();
+    oversized.extend(std::iter::repeat_n(b' ', 50 * 1024));
+    cases.push(("oversized".into(), oversized));
+    cases.push(("empty".into(), Vec::new()));
+    let mut invalid = HELP.as_bytes().to_vec();
+    invalid.push(0xff);
+    cases.push(("non-UTF-8".into(), invalid));
+    for (case, help) in cases {
+        std::fs::write(fixture.root.join("help"), help).unwrap();
+        assert_eq!(
+            fixture.renew().await,
+            Err(CREDENTIAL_REFRESH_UNSUPPORTED_HOST),
+            "{case}"
+        );
+        fixture.assert_no_turn_or_charge(&case);
+    }
+    // A failing help command is refused even when its output looks compatible.
+    std::fs::write(fixture.root.join("help"), HELP).unwrap();
+    std::fs::write(fixture.root.join("help-mode"), "fail").unwrap();
+    assert_eq!(
+        fixture.renew().await,
+        Err(CREDENTIAL_REFRESH_UNSUPPORTED_HOST)
+    );
+    fixture.assert_no_turn_or_charge("failed help");
+}
+
+/// Option entries may use other layouts that still name the exact options.
+#[tokio::test]
+async fn help_option_entries_in_other_layouts_qualify() {
+    let fixture = Fixture::new(true);
+    fixture.store(120, true);
+    let help = HELP
+        .replacen(
+            "  --system-prompt <prompt>",
+            "  --system-prompt=<prompt>",
+            1,
+        )
+        .replacen("  --model <model>     ", "\t--model <model>\t", 1)
+        .replacen("  -p, --print", "    --print, -p", 1);
+    std::fs::write(fixture.root.join("help"), help).unwrap();
+    assert_eq!(fixture.renew().await, Ok(Renewal::StillValid));
+    assert_eq!(fixture.calls().len(), 1);
+}
+
+/// Help far above a reduced 8 KiB pipe capacity, like the 22 KiB help of recent
+/// releases, qualifies when it stays within the 48 KiB ceiling.
+#[tokio::test]
+async fn large_valid_help_within_the_ceiling_qualifies() {
+    let fixture = Fixture::new(true);
+    fixture.store(-1, true);
+    fixture.mode("renew", 28_800);
+    let options: String = (0..160)
+        .map(|n| {
+            format!(
+                "{:<52}Synthetic option {n} that changes one aspect of the session; see the\n\
+                 {:52}documentation for accepted values and defaults.\n",
+                format!("  --synthetic-option-{n:03} <value>"),
+                ""
+            )
+        })
+        .collect();
+    let help = HELP.replacen("  -v, --version", &format!("{options}  -v, --version"), 1);
+    assert!(
+        (32 * 1024..48 * 1024).contains(&help.len()),
+        "{}",
+        help.len()
+    );
+    std::fs::write(fixture.root.join("help"), help).unwrap();
+    assert_eq!(fixture.renew().await, Ok(Renewal::Renewed));
+    assert_eq!(fixture.help_calls(), 1);
+    assert_eq!(fixture.calls().len(), 1);
+}
+
+/// The print turn uses no option outside the help-probe requirement, and vice versa.
+#[test]
+fn required_help_options_match_the_print_turn_arguments() {
+    let mut used: Vec<&str> = profile::cli_arguments()
+        .into_iter()
+        .filter(|argument| argument.starts_with('-') && *argument != "--")
+        .collect();
+    let mut required = profile::REQUIRED_OPTIONS.to_vec();
+    used.sort_unstable();
+    required.sort_unstable();
+    assert_eq!(used, required);
+}
+
+#[tokio::test]
+async fn hung_help_probe_is_bounded_and_refuses_without_a_turn() {
+    let fixture = Fixture::new(true);
+    fixture.store(-1, true);
+    std::fs::write(fixture.root.join("help-mode"), "hang").unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(
+        fixture.renew().await,
+        Err(CREDENTIAL_REFRESH_UNSUPPORTED_HOST)
+    );
+    assert!(started.elapsed() < Duration::from_secs(15));
+    let pid = std::fs::read_to_string(fixture.root.join("help-leader"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(process_stopped(pid));
+    fixture.assert_no_turn_or_charge("hung help");
+}
+
+#[tokio::test]
+async fn help_probe_descendant_is_cleaned_before_the_turn() {
+    let fixture = Fixture::new(true);
+    fixture.store(120, true);
+    std::fs::write(fixture.root.join("help-mode"), "orphan").unwrap();
+    assert_eq!(fixture.renew().await, Ok(Renewal::StillValid));
+    let pid = std::fs::read_to_string(fixture.root.join("help-descendant"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(process_stopped(pid));
+    assert_eq!(fixture.calls().len(), 1);
 }
 
 #[tokio::test]
