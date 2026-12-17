@@ -775,6 +775,26 @@ async fn missing_lookalike_or_invalid_help_options_refuse_before_any_turn() {
         .replacen("Model for the current session", "Like --model", 1);
     assert!(!help.contains("Model for"));
     cases.push(("description mention".into(), help.into_bytes()));
+    // A description after a single space, including one with commas, declares no
+    // option; only the initial declaration and its comma-delimited aliases count.
+    let model = HELP
+        .lines()
+        .find(|line| line.starts_with("  --model "))
+        .unwrap();
+    for spoof in [
+        "  --fallback <name> use --model only in IDE",
+        "  --fallback Like --fallback, --model",
+        "  --fallback <name>, --model",
+        "  --fallback, then --model <model>",
+        "  -f, --fallback <name> a, --model",
+        "  --fallback=<name>, or --model",
+        "  --fallback=<local,--model,remote>",
+        "  --fallback=<local, --model remote>",
+    ] {
+        let help = HELP.replacen(model, spoof, 1);
+        assert!(!help.lines().any(|line| line.starts_with("  --model ")));
+        cases.push((format!("description spoof {spoof}"), help.into_bytes()));
+    }
     // A wrapped description line, aligned under the description column, can begin
     // with an option name; it is not an entry.
     let wrapped = format!(

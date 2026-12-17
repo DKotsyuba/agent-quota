@@ -240,6 +240,11 @@ pub(crate) async fn run_helper(
         if !guard.owner.child_running() {
             break Ok(());
         }
+        // A synchronous refresh can outlast the tick period, leaving the next tick
+        // always ready; check the absolute deadline before every further refresh.
+        if tokio::time::Instant::now() >= deadline {
+            break Err(HelperError::Failed);
+        }
         tokio::select! {
             result = &mut read, if output.is_none() => match result {
                 Ok(bytes) => output = Some(bytes),

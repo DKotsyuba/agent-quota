@@ -311,9 +311,9 @@ fn supported_version(output: &[u8]) -> bool {
 /// Checks that the help text lists every name in [`REQUIRED_OPTIONS`] as an option.
 ///
 /// Only option entries count: a line starting with `-` after at most
-/// [`MAX_ENTRY_INDENT`] bytes of indentation, up to the first tab or double space
-/// that begins its description. Names are compared exactly, so prefixes, extensions
-/// and mentions in descriptions, including wrapped description lines, do not match.
+/// [`MAX_ENTRY_INDENT`] bytes of indentation. See [`entry_names`] for the names an
+/// entry declares. Names are compared exactly, so prefixes, extensions and mentions
+/// in descriptions, including wrapped description lines, do not match.
 fn lists_required_options(output: &[u8]) -> bool {
     let Ok(text) = std::str::from_utf8(output) else {
         return false;
@@ -325,15 +325,39 @@ fn lists_required_options(output: &[u8]) -> bool {
             (line.len() - entry.len() <= MAX_ENTRY_INDENT && entry.starts_with('-'))
                 .then_some(entry)
         })
-        .flat_map(|line| {
-            let line = line.split_once('\t').map_or(line, |(entry, _)| entry);
-            let entry = line.split_once("  ").map_or(line, |(entry, _)| entry);
-            entry.split([',', ' '])
-        })
-        .filter(|name| name.starts_with('-'))
-        .map(|name| name.split_once('=').map_or(name, |(name, _)| name))
+        .flat_map(entry_names)
         .collect();
     REQUIRED_OPTIONS.iter().all(|name| listed.contains(name))
+}
+
+/// Returns the option names declared at the start of one help entry.
+///
+/// The entry's first word is its initial declaration; a trailing comma continues
+/// the list with one more alias word, as in `-p, --print`. Each name must start
+/// with `-`. A word's names end at its first `=`, before any comma splitting, and
+/// that word always ends the list: the value (even one containing or ending in
+/// commas) declares nothing and no later word is read as another alias. Otherwise
+/// the list ends at the first word without a trailing comma or the first word that
+/// is not an option, so argument placeholders and descriptions, even ones with
+/// commas, declare nothing.
+fn entry_names(entry: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    for word in entry.split_ascii_whitespace() {
+        let (declared, continues) = match word.split_once('=') {
+            Some((declared, _)) => (declared, false),
+            None => word.strip_suffix(',').map_or((word, false), |w| (w, true)),
+        };
+        for name in declared.split(',') {
+            if !name.starts_with('-') {
+                return names;
+            }
+            names.push(name);
+        }
+        if !continues {
+            break;
+        }
+    }
+    names
 }
 
 /// Command allowlist for the probes and the print turn. Clearing the whole environment
