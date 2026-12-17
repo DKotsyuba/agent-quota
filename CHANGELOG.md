@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.5.5
+
 ### Fixed
 
 - Claude OAuth renewal no longer refuses Claude Code releases after 2.1.322.
