@@ -1,8 +1,10 @@
 # agent-quota architecture and agent-run integration
 
 Status: a resident service, local store, quota calculations, CLI/MCP, and a
-versioned local API are implemented. Automatic Agent Bridge notifications are
-not implemented, and old quota history is intentionally not imported.
+versioned local API are implemented. An opt-in Agent Bridge Pull v1 producer is
+available through `hook bridge-pull`; legacy hooks remain until cutover.
+Automatic Agent Bridge notifications are not implemented, and old quota history
+is intentionally not imported.
 
 ## Product boundary
 
@@ -25,8 +27,8 @@ provider and account ranking multipliers and the provider-to-model offering used
 for ranking are Quota configuration ([configuration](configuration.md#capacity-ranking)).
 Quota serves the account-free ranked order through `get_capacity`, the CLI
 `capacity` (`--pace` for quota pace), the socket methods `capacity` and
-`pace_capacity`, and the `hook context` `UserPromptSubmit` block
-([API](api.md#capacity-order)). agent-run keeps its admission read: a fresh
+`pace_capacity`, the `hook context` `UserPromptSubmit` block, and the opt-in
+`hook bridge-pull` producer ([API](api.md#capacity-order)). agent-run keeps its admission read: a fresh
 `snapshot` or `pace_snapshot` per decision for `quota_exhausted` refusals and
 account selection.
 
@@ -131,6 +133,26 @@ Legacy rows without valid membership and rows with an explicitly empty model set
 are different. The selection fallback uses pool-equals-model; legacy latch
 settlement uses its historical any-model rule. Equal observation times are
 ordered using the stored row identity.
+
+## Bridge Pull producer (opt-in)
+
+`agent-quota hook bridge-pull` lets Agent Bridge request Quota context at a
+`UserPromptSubmit` event using Bridge Pull v1 (`bridge.pull.v1`). Bridge alone
+delivers context: Quota answers one request on stdin with one reply on stdout,
+and Bridge parses it, enforces the plan deadline and budget, stores isolated
+cookies per actor and producer, and prints any native context. Quota's producer
+is stateless, never prints an `additionalContext` envelope, and never reads or
+writes the legacy hook ledger; it answers `deliver` and `shadow` identically
+with no side effects. Opt-in is explicit in Bridge configuration, and this
+repository makes no rollout claim.
+
+Legacy `hook context` hooks remain unchanged until cutover. There is no direct
+fallback from the new path: when Bridge is unavailable or rejects the producer
+reply, Quota content is not delivered to the session. The existing 1899-character
+default renderer budget and the request's `max_bytes` UTF-8 byte ceiling apply to
+the reply ([CLI and hooks](cli-and-hooks.md#bridge-pull-producer-hook-bridge-pull),
+[API](api.md#bridge-pull-v1-producer-exchange)). Pull requests are not automatic
+push notifications.
 
 ## Bridge warnings (not implemented)
 

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Added
+
+- Opt-in `agent-quota hook bridge-pull` answers one Bridge Pull v1
+  (`bridge.pull.v1`) `UserPromptSubmit` request over stdin/stdout for Agent
+  Bridge to deliver. It is stateless, uses isolated cookies, keeps change-only
+  and outage/recovery behavior, enforces the existing renderer cap and the
+  request's UTF-8 `max_bytes` budget, and never prints a native context envelope
+  or touches the legacy hook ledger. Legacy `hook context` hooks remain until
+  cutover; no rollout or automatic push notifications are added.
+
 ## 0.5.6
 
 ### Fixed

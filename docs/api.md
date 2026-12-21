@@ -1048,3 +1048,27 @@ is provided for a root-managed scheduler; it is not installed or enabled by
 Quota. The operator must arrange its trusted configuration, private worker home,
 and separate execution identities. The synthetic tests in this repository do not qualify the real cross-UID path;
 host qualification is recorded in `family.toml` and the changelog. macOS is unqualified.
+
+## Bridge Pull v1 producer exchange
+
+`agent-quota hook bridge-pull` is not a Unix socket method. It implements the opt-in
+`bridge.pull.v1` producer contract over stdin/stdout using the shared
+`bridge-protocol` crate (see [CLI and hooks](cli-and-hooks.md#bridge-pull-producer-hook-bridge-pull)
+for invocation and behavior). Bridge writes one request frame plus LF to the
+producer's stdin and closes it; the producer writes one reply frame plus LF to
+stdout and exits.
+
+The request identifies the actor and event, the mode (`deliver` or `shadow`),
+time budget `deadline_ms`, UTF-8 byte budget `max_bytes` for total item text, and
+optional `last_delivered` (`cookie`, `same_context`). Quota answers only
+`UserPromptSubmit` for a `root` actor matching `--host` and the canonical native
+address/session, and reads `native.session_id` and `native.hook_event_name` for
+that check; no other native field is retained or reflected. Replies are `ok`
+with one `quota.capacity` or `quota.unavailable` item, `empty`, or `unavailable`
+with a static diagnostic code. The only cookie values produced are `q:<64
+lowercase hex>` (full block digest) and `u` (outage); an absent cookie keeps
+Bridge's stored cookie. The producer is stateless and does not touch the legacy
+hook ledger. Legacy `hook context` hooks remain available until cutover; this
+exchange provides no direct native fallback, claims no rollout, and adds no
+automatic push notifications. See [agent-run integration](quota-integration.md#bridge-pull-producer-opt-in)
+for the delivery boundary.
