@@ -950,8 +950,13 @@ fn pull_request(mode: &str, host: &str, session: &str) -> Value {
     })
 }
 
-/// Runs the real `hook bridge-pull` CLI and validates one protocol reply.
-async fn bridge_pull(state_home: &Path, host: &str, socket: &Path, request: &Value) -> Value {
+/// Runs the real `hook bridge-pull` CLI without asserting its exit status.
+async fn bridge_pull_raw(
+    state_home: &Path,
+    host: &str,
+    socket: &Path,
+    request: &Value,
+) -> std::process::Output {
     let frame = serde_json::to_string(request).unwrap();
     let mut child = Command::new(binary())
         .args(["hook", "bridge-pull", "--host", host, "--socket"])
@@ -970,7 +975,13 @@ async fn bridge_pull(state_home: &Path, host: &str, socket: &Path, request: &Val
         .write_all(format!("{frame}\n").as_bytes())
         .await
         .unwrap();
-    let output = child.wait_with_output().await.unwrap();
+    child.wait_with_output().await.unwrap()
+}
+
+/// Runs the real `hook bridge-pull` CLI and validates one protocol reply.
+async fn bridge_pull(state_home: &Path, host: &str, socket: &Path, request: &Value) -> Value {
+    let frame = serde_json::to_string(request).unwrap();
+    let output = bridge_pull_raw(state_home, host, socket, request).await;
     assert!(output.status.success() && output.stderr.is_empty());
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.ends_with('\n'));
@@ -1600,7 +1611,8 @@ async fn hook_bridge_pull_refuses_invalid_boundaries_and_read_failures() {
 }
 
 /// Bridge Pull refuses oversize UTF-8 text without truncating or advancing the
-/// cookie, and bounds a slow service read by the request deadline.
+/// cookie, reports normal outage replies, and exits with the protocol watchdog
+/// code when a blocked service read reaches the request deadline.
 #[tokio::test]
 async fn hook_bridge_pull_enforces_byte_budget_and_deadline() {
     let root = tempfile::tempdir().unwrap();
@@ -1644,6 +1656,11 @@ async fn hook_bridge_pull_enforces_byte_budget_and_deadline() {
     notice_overflow["last_delivered"] = json!({"cookie": q63, "same_context": false});
     let notice_overflow = bridge_pull(root.path(), "codex", &absent, &notice_overflow).await;
     assert_pull_unavailable(&notice_overflow, "budget_exceeded");
+    let mut outage_request = pull_request("deliver", "codex", "s1");
+    outage_request["last_delivered"] = json!({"cookie": q63, "same_context": false});
+    let outage = bridge_pull(root.path(), "codex", &absent, &outage_request).await;
+    assert_pull_outage_text(pull_item(&outage, "quota.unavailable"));
+    assert_eq!(outage["cookie"], "u");
     tokio::time::timeout(Duration::from_secs(5), server)
         .await
         .unwrap()
@@ -1659,16 +1676,104 @@ async fn hook_bridge_pull_enforces_byte_budget_and_deadline() {
     let mut deadline_request = pull_request("deliver", "codex", "s1");
     deadline_request["deadline_ms"] = json!(50);
     deadline_request["last_delivered"] = json!({"cookie": q63, "same_context": false});
-    let timed = tokio::time::timeout(
+    let timed_out = tokio::time::timeout(
         Duration::from_secs(2),
-        bridge_pull(root.path(), "codex", &slow_socket, &deadline_request),
+        bridge_pull_raw(root.path(), "codex", &slow_socket, &deadline_request),
     )
     .await
     .expect("bridge-pull deadline");
-    let notice = pull_item(&timed, "quota.unavailable");
-    assert_pull_outage_text(notice);
-    assert_eq!(timed["cookie"], "u");
+    assert_eq!(
+        timed_out.status.code(),
+        Some(bridge_protocol::pull::PULL_DEADLINE_EXIT_CODE)
+    );
+    assert!(timed_out.stdout.is_empty() && timed_out.stderr.is_empty());
     slow.abort();
+    assert!(!root.path().join("agent-quota").exists());
+}
+
+/// Bridge Pull matches the legacy 1899-character hook cap on a long multibyte
+/// block without splitting lines or UTF-8, and refuses oversize bytes without
+/// advancing the cookie.
+#[tokio::test]
+async fn hook_bridge_pull_matches_legacy_cap_on_long_multibyte_block() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = root.path().join("q.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut long = pace_capacity_reply("steady", 63.0);
+    let template = long["result"]["providers"][0].clone();
+    let providers = long["result"]["providers"].as_array_mut().unwrap();
+    providers.clear();
+    for index in 0..50 {
+        let mut provider = template.clone();
+        provider["provider"] = json!(format!("p{index:02}"));
+        providers.push(provider);
+    }
+    let server = spawn_service(
+        listener,
+        vec![
+            ("pace_capacity", long.clone()),
+            ("pace_capacity", long.clone()),
+            ("pace_capacity", long.clone()),
+            ("pace_capacity", long.clone()),
+            ("pace_capacity", long.clone()),
+        ],
+    );
+    let legacy_state = root.path().join("legacy-state");
+    std::fs::create_dir(&legacy_state).unwrap();
+    std::fs::set_permissions(&legacy_state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let prompt = br#"{"session_id":"legacy","hook_event_name":"UserPromptSubmit"}"#;
+    let output = hook_cli(&legacy_state, "codex", &socket, prompt).await;
+    let envelope: Value = serde_json::from_str(&output).unwrap();
+    let legacy = envelope["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    const HOOK_DEFAULT_CHARS: usize = 1899;
+    assert!(
+        legacy.chars().count() <= HOOK_DEFAULT_CHARS,
+        "{}",
+        legacy.chars().count()
+    );
+    assert!(legacy.len() > HOOK_DEFAULT_CHARS);
+    let lines: Vec<_> = legacy.lines().collect();
+    assert!(lines.last().unwrap().starts_with("More providers omitted;"));
+    assert!(
+        lines[lines.len() - 2].starts_with('p') && lines[lines.len() - 2].contains(" · "),
+        "{}",
+        lines[lines.len() - 2]
+    );
+    assert!(
+        lines[1..lines.len() - 1]
+            .iter()
+            .all(|line| line.starts_with('p') && line.contains(" · ") && line.ends_with(')'))
+    );
+    let mut request = pull_request("deliver", "codex", "s1");
+    request["max_bytes"] = json!(65536);
+    let wide = bridge_pull(root.path(), "codex", &socket, &request).await;
+    assert_eq!(pull_item(&wide, "quota.capacity"), legacy);
+    let cookie = wide["cookie"].as_str().unwrap().to_owned();
+    assert_quota_cookie(&cookie);
+    let exact_bytes = u32::try_from(legacy.len()).unwrap();
+    request["max_bytes"] = json!(exact_bytes);
+    let exact = bridge_pull(root.path(), "codex", &socket, &request).await;
+    assert_eq!(pull_item(&exact, "quota.capacity"), legacy);
+    assert_eq!(exact["cookie"], cookie.as_str());
+    // The character cap alone fits, but the UTF-8 byte count exceeds the same budget.
+    request["max_bytes"] = json!(HOOK_DEFAULT_CHARS);
+    request["last_delivered"] = json!({"cookie":"u","same_context":true});
+    let overflow = bridge_pull(root.path(), "codex", &socket, &request).await;
+    assert_pull_unavailable(&overflow, "budget_exceeded");
+    let mut short = pull_request("deliver", "codex", "s1");
+    short["max_bytes"] = json!(10);
+    let short = bridge_pull(root.path(), "codex", &socket, &short).await;
+    assert_pull_empty(&short);
+    assert_eq!(short["diag"]["code"], "empty");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(!root.path().join("agent-quota").exists());
 }
 

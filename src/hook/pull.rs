@@ -148,6 +148,9 @@ fn item_answer(kind: &str, text: String, cookie: &str) -> PullAnswer {
 }
 
 /// Answers a reachable quota read with change-only delivery and full-digest state.
+///
+/// Refuses UTF-8 text over the request's `max_bytes` without truncating or
+/// advancing the cookie.
 fn reachable(block: crate::capacity::HookBlock, prior: &Prior, max_bytes: usize) -> PullAnswer {
     let crate::capacity::HookBlock { text, digest } = block;
     let cookie = quota_cookie(&digest);
@@ -177,6 +180,10 @@ fn outage(prior: &Prior, max_bytes: usize) -> PullAnswer {
 }
 
 /// Validates one request and answers it within its remaining deadline budget.
+///
+/// The shared renderer keeps the `HOOK_DEFAULT_CHARS` ceiling and renders at
+/// most `max_bytes` characters; text whose UTF-8 length still exceeds
+/// `max_bytes` fails `reachable` without advancing the cookie.
 fn answer(
     host: Host,
     socket: Option<PathBuf>,
@@ -191,13 +198,18 @@ fn answer(
         return PullAnswer::unavailable("invalid_cookie");
     };
     let max_bytes = usize::try_from(request.max_bytes).unwrap_or(usize::MAX);
+    let render_limit = crate::capacity::HOOK_DEFAULT_CHARS.min(max_bytes);
     let budget = Duration::from_millis(u64::from(request.deadline_ms));
     let fetch = match budget.checked_sub(started.elapsed()) {
         Some(remaining) if !remaining.is_zero() => {
             let deadline = tokio::time::Instant::now() + remaining;
             tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current()
-                    .block_on(fetch_hook_block(socket, server_uid, max_bytes, deadline))
+                tokio::runtime::Handle::current().block_on(fetch_hook_block(
+                    socket,
+                    server_uid,
+                    render_limit,
+                    deadline,
+                ))
             })
         }
         _ => HookFetch::Outage,
