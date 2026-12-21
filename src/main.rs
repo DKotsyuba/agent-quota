@@ -263,6 +263,19 @@ enum HookCommand {
         #[arg(long, default_value_t = capacity::HOOK_DEFAULT_CHARS)]
         max_chars: usize,
     },
+    /// Answer one Bridge Pull v1 `UserPromptSubmit` request without hook state.
+    ///
+    /// Reads one request from stdin and writes one reply to stdout; the caller's
+    /// last-delivered cookie carries change suppression and outage tracking.
+    BridgePull {
+        /// Host harness whose canonical address and projected native fields must match.
+        #[arg(long, default_value = "claude")]
+        host: Host,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        server_uid: Option<u32>,
+    },
 }
 
 /// Owner priority subcommands; writes need a UID in `[priority] writer_uids`.
@@ -821,6 +834,60 @@ async fn read_service(
     }
 }
 
+/// Outcome of one read-only quota fetch shared by hook entry points.
+pub(crate) enum HookFetch {
+    /// Reachable service produced a rendered block, or none within the budget.
+    Rendered(Option<capacity::HookBlock>),
+    /// Service unreachable, unavailable, or the read deadline elapsed.
+    Outage,
+    /// Other service or fallback failure.
+    Other,
+}
+
+/// Performs the deadline-bounded pace read, legacy fallback and bounded renderer.
+pub(crate) async fn fetch_hook_block(
+    socket: Option<PathBuf>,
+    server_uid: Option<u32>,
+    limit: usize,
+    deadline: tokio::time::Instant,
+) -> HookFetch {
+    let Ok(path) = socket_path(socket) else {
+        return HookFetch::Outage;
+    };
+    let request = |method: &str| ipc::Request {
+        version: 1,
+        method: method.into(),
+        ..Default::default()
+    };
+    let uid = server_uid.unwrap_or_else(ipc::owner_uid);
+    let read = |method| {
+        let request = request(method);
+        let path = path.clone();
+        async move { tokio::time::timeout_at(deadline, ipc::request(&path, &request, uid)).await }
+    };
+    match read("pace_capacity").await {
+        Ok(Ok(ipc::Reply::Result { result, .. })) => {
+            let rendered = match pace_view::hook_block(result, limit) {
+                Ok(block) => block,
+                Err(reason) => pace_view::notice_block(reason, limit),
+            };
+            HookFetch::Rendered(rendered)
+        }
+        Ok(Ok(ipc::Reply::Error { error, .. })) if error == "unsupported_method" => {
+            match read("capacity").await {
+                Ok(Ok(ipc::Reply::Result { result, .. })) => {
+                    HookFetch::Rendered(pace_view::legacy_block(result, limit))
+                }
+                _ => HookFetch::Other,
+            }
+        }
+        Ok(Ok(ipc::Reply::Error { error, .. }) | Err(error)) if error != "unavailable" => {
+            HookFetch::Other
+        }
+        _ => HookFetch::Outage,
+    }
+}
+
 /// Handles host lifecycle input and performs deadline-bounded pace capacity reads.
 ///
 /// A service without `pace_capacity` gets one more read of the legacy order,
@@ -866,41 +933,13 @@ async fn hook_context(
             let _ = hook::unavailable(base, *key, print_context);
         }
     };
-    let Ok(path) = socket_path(socket) else {
-        unavailable();
-        return;
-    };
-    let request = |method: &str| ipc::Request {
-        version: 1,
-        method: method.into(),
-        ..Default::default()
-    };
-    let uid = server_uid.unwrap_or_else(ipc::owner_uid);
-    let read = |method| {
-        let request = request(method);
-        let path = path.clone();
-        async move { tokio::time::timeout_at(deadline, ipc::request(&path, &request, uid)).await }
-    };
-    let block = match read("pace_capacity").await {
-        Ok(Ok(ipc::Reply::Result { result, .. })) => {
-            match pace_view::hook_block(result, max_chars) {
-                Ok(block) => block,
-                Err(reason) => pace_view::notice_block(reason, max_chars),
-            }
-        }
-        Ok(Ok(ipc::Reply::Error { error, .. })) if error == "unsupported_method" => {
-            match read("capacity").await {
-                Ok(Ok(ipc::Reply::Result { result, .. })) => {
-                    pace_view::legacy_block(result, max_chars)
-                }
-                _ => return,
-            }
-        }
-        Ok(Ok(ipc::Reply::Error { error, .. }) | Err(error)) if error != "unavailable" => return,
-        _ => {
+    let block = match fetch_hook_block(socket, server_uid, max_chars, deadline).await {
+        HookFetch::Rendered(block) => block,
+        HookFetch::Outage => {
             unavailable();
             return;
         }
+        HookFetch::Other => return,
     };
     if let Some(block) = block
         && tokio::time::Instant::now() < deadline
@@ -1594,6 +1633,17 @@ async fn main() -> ExitCode {
             hook_context(host, socket, server_uid, max_chars).await;
             ExitCode::SUCCESS
         }
+        Commands::Hook {
+            command:
+                HookCommand::BridgePull {
+                    host,
+                    socket,
+                    server_uid,
+                },
+        } => match hook::pull::serve(host, socket, server_uid) {
+            Ok(_) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        },
         Commands::ServiceStatus { socket, server_uid } => {
             read_service(socket, server_uid, "status", Vec::new(), None).await
         }

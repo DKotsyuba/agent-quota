@@ -926,6 +926,128 @@ fn assert_outage_notice(output: &str) {
     assert!(stamp.ends_with('Z') && !stamp.contains('\n'));
 }
 
+/// Builds one synthetic `bridge.pull.v1` UserPromptSubmit request.
+fn pull_request(mode: &str, host: &str, session: &str) -> Value {
+    let harness = if host == "claude" {
+        "claude-code"
+    } else {
+        "codex"
+    };
+    json!({
+        "protocol":"bridge.pull.v1",
+        "request_id":"ev-pull-test",
+        "mode":mode,
+        "deadline_ms":1000,
+        "max_bytes":4096,
+        "event":{"name":"UserPromptSubmit"},
+        "actor":{
+            "address":format!("local/{harness}/store/{session}"),
+            "harness":harness,
+            "role":"root",
+            "context_gen":1
+        },
+        "native":{"session_id":session,"hook_event_name":"UserPromptSubmit"}
+    })
+}
+
+/// Runs the real `hook bridge-pull` CLI and validates one protocol reply.
+async fn bridge_pull(state_home: &Path, host: &str, socket: &Path, request: &Value) -> Value {
+    let frame = serde_json::to_string(request).unwrap();
+    let mut child = Command::new(binary())
+        .args(["hook", "bridge-pull", "--host", host, "--socket"])
+        .arg(socket)
+        .env("XDG_STATE_HOME", state_home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{frame}\n").as_bytes())
+        .await
+        .unwrap();
+    let output = child.wait_with_output().await.unwrap();
+    assert!(output.status.success() && output.stderr.is_empty());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.ends_with('\n'));
+    assert!(!stdout.contains("additionalContext"), "{stdout}");
+    let reply_frame = stdout.strip_suffix('\n').unwrap();
+    assert!(!reply_frame.contains('\n'));
+    let decoded = bridge_protocol::pull::decode_pull_request(frame.as_bytes()).unwrap();
+    bridge_protocol::pull::decode_pull_reply(reply_frame.as_bytes(), &decoded).unwrap();
+    serde_json::from_str(reply_frame).unwrap()
+}
+
+/// Answers queued synthetic RPC requests on a bound test listener.
+fn spawn_service(
+    listener: tokio::net::UnixListener,
+    exchanges: Vec<(&'static str, Value)>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        for (method, result) in exchanges {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&line).unwrap()["method"],
+                method
+            );
+            stream
+                .write_all(format!("{result}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+    })
+}
+
+/// Checks a safe unavailable reply carries no items or cookie update.
+fn assert_pull_unavailable(reply: &Value, code: &str) {
+    assert_eq!(reply["status"], "unavailable", "{reply}");
+    assert!(reply.get("items").is_none(), "{reply}");
+    assert!(reply.get("cookie").is_none(), "{reply}");
+    assert_eq!(reply["diag"]["code"], code, "{reply}");
+}
+
+/// Checks an empty reply keeps the stored cookie unchanged.
+fn assert_pull_empty(reply: &Value) {
+    assert_eq!(reply["status"], "empty", "{reply}");
+    assert!(reply.get("items").is_none(), "{reply}");
+    assert!(reply.get("cookie").is_none(), "{reply}");
+}
+
+/// Returns the single item text and asserts its kind.
+fn pull_item<'a>(reply: &'a Value, kind: &str) -> &'a str {
+    assert_eq!(reply["status"], "ok", "{reply}");
+    let items = reply["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{reply}");
+    assert_eq!(items[0]["kind"], kind, "{reply}");
+    items[0]["text"].as_str().unwrap()
+}
+
+/// Checks a cookie is a full lowercase hex digest under the quota prefix.
+fn assert_quota_cookie(cookie: &str) -> &str {
+    let digest = cookie.strip_prefix("q:").unwrap();
+    assert_eq!(digest.len(), 64);
+    assert!(
+        digest
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    );
+    cookie
+}
+
+/// Checks the bounded single-line outage notice without a fixed wall time.
+fn assert_pull_outage_text(text: &str) {
+    let stamp = text.strip_prefix("Quota unavailable since ").unwrap();
+    assert_eq!(stamp.len(), 6);
+    assert!(stamp.ends_with('Z') && !stamp.contains('\n'));
+}
+
 /// Without a reachable service the hook prints nothing and still exits successfully.
 #[tokio::test]
 async fn hook_context_is_silent_without_service() {
@@ -1244,6 +1366,310 @@ async fn hook_context_lifecycle_sources_and_sessions_stay_isolated() {
             .is_empty()
     );
     server.abort();
+}
+
+/// Bridge Pull tracks changes only through cookies in both modes and hosts,
+/// ignores the legacy ledger, and re-emits once after outage or refresh.
+#[tokio::test]
+async fn hook_bridge_pull_uses_cookies_without_legacy_ledger_state() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = root.path().join("q.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let legacy = json!({"version":1,"result":{"schema_version":1,"evaluated_at":1000.0,
+        "coverage":{"state":"complete"},"providers":[{"provider":"codex","models":[{
+            "model":"gpt","status":"available"}]}]}});
+    let unsupported = json!({"version":1,"error":"unsupported_method"});
+    let server = spawn_service(
+        listener,
+        vec![
+            ("pace_capacity", pace_capacity_reply("steady", 63.0)),
+            ("pace_capacity", pace_capacity_reply("steady", 63.0)),
+            ("pace_capacity", pace_capacity_reply("steady", 63.0)),
+            ("pace_capacity", pace_capacity_reply("steady", 69.0)),
+            ("pace_capacity", pace_capacity_reply("steady", 63.0)),
+            ("pace_capacity", pace_capacity_reply("steady", 70.0)),
+            ("pace_capacity", pace_capacity_reply("steady", 70.0)),
+            ("pace_capacity", pace_capacity_reply("steady", 70.0)),
+            ("pace_capacity", pace_capacity_reply("steady", 70.0)),
+            ("pace_capacity", unsupported),
+            ("capacity", legacy),
+        ],
+    );
+    let legacy_prompt = br#"{"session_id":"s1","hook_event_name":"UserPromptSubmit"}"#;
+    assert!(
+        hook_cli(root.path(), "codex", &socket, legacy_prompt)
+            .await
+            .contains("steady 5h 63%")
+    );
+    let ledger = root.path().join("agent-quota/hook/sessions.json");
+    let saved = std::fs::read(&ledger).unwrap();
+    let mut first = pull_request("deliver", "codex", "s1");
+    first["native"]["tool_input"] = json!({"secret":"SYNTHETIC_PULL_SECRET"});
+    let delivered = bridge_pull(root.path(), "codex", &socket, &first).await;
+    let delivered_text = pull_item(&delivered, "quota.capacity");
+    assert!(delivered_text.contains("steady 5h 63%"));
+    let q63 = delivered["cookie"].as_str().unwrap().to_owned();
+    assert_quota_cookie(&q63);
+    assert!(!delivered_text.contains(&q63));
+    assert!(!delivered.to_string().contains("SYNTHETIC_PULL_SECRET"));
+    let shadow_request = pull_request("shadow", "claude", "s1");
+    let shadow = bridge_pull(root.path(), "claude", &socket, &shadow_request).await;
+    assert_eq!(shadow["status"], delivered["status"]);
+    assert_eq!(shadow["items"], delivered["items"]);
+    assert_eq!(shadow["cookie"], delivered["cookie"]);
+    assert_eq!(std::fs::read(&ledger).unwrap(), saved);
+    let absent = root.path().join("absent.sock");
+    let old_deliver = pull_request("deliver", "codex", "s1");
+    assert_pull_empty(&bridge_pull(root.path(), "codex", &absent, &old_deliver).await);
+    let old_shadow = pull_request("shadow", "codex", "s1");
+    assert_pull_empty(&bridge_pull(root.path(), "codex", &absent, &old_shadow).await);
+    let with_prior = |cookie: Option<&str>, same_context: bool| {
+        let mut request = pull_request("deliver", "codex", "s1");
+        if let Some(cookie) = cookie {
+            request["last_delivered"] = json!({"cookie": cookie, "same_context": same_context});
+        }
+        request
+    };
+    // Steady 69 shares the 10-point digest bucket with steady 63.
+    assert_pull_empty(
+        &bridge_pull(root.path(), "codex", &socket, &with_prior(Some(&q63), true)).await,
+    );
+    assert_eq!(std::fs::read(&ledger).unwrap(), saved);
+    let refreshed = bridge_pull(
+        root.path(),
+        "codex",
+        &socket,
+        &with_prior(Some(&q63), false),
+    )
+    .await;
+    assert!(pull_item(&refreshed, "quota.capacity").contains("steady 5h 63%"));
+    assert_eq!(refreshed["cookie"], q63.as_str());
+    let changed = bridge_pull(root.path(), "codex", &socket, &with_prior(Some(&q63), true)).await;
+    assert!(pull_item(&changed, "quota.capacity").contains("steady 5h 70%"));
+    let q70 = changed["cookie"].as_str().unwrap().to_owned();
+    assert_quota_cookie(&q70);
+    assert_ne!(q70, q63);
+    assert_pull_empty(
+        &bridge_pull(root.path(), "codex", &socket, &with_prior(Some(&q70), true)).await,
+    );
+    for same_context in [false, true] {
+        let outage = bridge_pull(
+            root.path(),
+            "codex",
+            &absent,
+            &with_prior(Some(&q70), same_context),
+        )
+        .await;
+        assert_pull_outage_text(pull_item(&outage, "quota.unavailable"));
+        assert_eq!(outage["cookie"], "u");
+    }
+    let mut u_refresh = pull_request("deliver", "codex", "s1");
+    u_refresh["last_delivered"] = json!({"cookie":"u","same_context":false});
+    assert_pull_empty(&bridge_pull(root.path(), "codex", &absent, &u_refresh).await);
+    let mut absent_refresh = pull_request("deliver", "codex", "s1");
+    absent_refresh["last_delivered"] = json!({"same_context":false});
+    assert_pull_empty(&bridge_pull(root.path(), "codex", &absent, &absent_refresh).await);
+    let recovered = bridge_pull(root.path(), "codex", &socket, &with_prior(Some("u"), true)).await;
+    assert!(pull_item(&recovered, "quota.capacity").contains("steady 5h 70%"));
+    assert_eq!(recovered["cookie"], q70.as_str());
+    assert_pull_empty(
+        &bridge_pull(root.path(), "codex", &socket, &with_prior(Some(&q70), true)).await,
+    );
+    // An older service falls back to the labeled legacy capacity order.
+    let mut fallback_request = pull_request("deliver", "codex", "s2");
+    fallback_request["native"]["tool_input"] = json!({"secret":"SYNTHETIC_PULL_SECRET"});
+    let fallback = bridge_pull(root.path(), "codex", &socket, &fallback_request).await;
+    let fallback_text = pull_item(&fallback, "quota.capacity");
+    assert!(
+        fallback_text.contains("Quota pace unavailable (service lacks pace_capacity)"),
+        "{fallback_text}"
+    );
+    assert!(
+        fallback_text.contains("codex: gpt available"),
+        "{fallback_text}"
+    );
+    assert_quota_cookie(fallback["cookie"].as_str().unwrap());
+    assert!(!fallback.to_string().contains("SYNTHETIC_PULL_SECRET"));
+    assert_eq!(std::fs::read(&ledger).unwrap(), saved);
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+/// Bridge Pull safely refuses mismatched boundaries, malformed cookies and
+/// other read failures without writing state or reflecting input secrets.
+#[tokio::test]
+async fn hook_bridge_pull_refuses_invalid_boundaries_and_read_failures() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let absent = root.path().join("absent.sock");
+    let mut base = pull_request("deliver", "codex", "s1");
+    base["native"]["tool_input"] = json!({"secret":"SYNTHETIC_PULL_SECRET"});
+    let denied = bridge_pull(root.path(), "claude", &absent, &base).await;
+    assert_pull_unavailable(&denied, "harness_mismatch");
+    assert!(!denied.to_string().contains("SYNTHETIC_PULL_SECRET"));
+    let mut wrong_role = base.clone();
+    wrong_role["actor"]["role"] = json!("child");
+    assert_pull_unavailable(
+        &bridge_pull(root.path(), "codex", &absent, &wrong_role).await,
+        "not_root",
+    );
+    let mut wrong_event = base.clone();
+    wrong_event["event"]["name"] = json!("SessionStart");
+    wrong_event["native"]["hook_event_name"] = json!("SessionStart");
+    assert_pull_unavailable(
+        &bridge_pull(root.path(), "codex", &absent, &wrong_event).await,
+        "unsupported_event",
+    );
+    let mut wrong_native_event = base.clone();
+    wrong_native_event["native"]["hook_event_name"] = json!("SessionStart");
+    assert_pull_unavailable(
+        &bridge_pull(root.path(), "codex", &absent, &wrong_native_event).await,
+        "event_mismatch",
+    );
+    let mut wrong_session = base.clone();
+    wrong_session["native"]["session_id"] = json!("other");
+    assert_pull_unavailable(
+        &bridge_pull(root.path(), "codex", &absent, &wrong_session).await,
+        "session_mismatch",
+    );
+    let mut missing_session = base.clone();
+    missing_session["native"]
+        .as_object_mut()
+        .unwrap()
+        .remove("session_id");
+    assert_pull_unavailable(
+        &bridge_pull(root.path(), "codex", &absent, &missing_session).await,
+        "session_mismatch",
+    );
+    for cookie in [
+        "x".to_owned(),
+        "q:".to_owned(),
+        "q:short".to_owned(),
+        "u:extra".to_owned(),
+        "bad-cookie-SYNTHETIC".to_owned(),
+        format!("q:{}", "A".repeat(64)),
+    ] {
+        let mut invalid = base.clone();
+        invalid["last_delivered"] = json!({"cookie": cookie, "same_context": true});
+        let reply = bridge_pull(root.path(), "codex", &absent, &invalid).await;
+        assert_pull_unavailable(&reply, "invalid_cookie");
+        assert!(!reply.to_string().contains(&cookie));
+    }
+    let socket = root.path().join("q.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let server = spawn_service(
+        listener,
+        vec![(
+            "pace_capacity",
+            json!({"version":1,"error":"invalid_request"}),
+        )],
+    );
+    let failed = bridge_pull(root.path(), "codex", &socket, &base).await;
+    assert_pull_unavailable(&failed, "service_error");
+    assert!(!failed.to_string().contains("SYNTHETIC_PULL_SECRET"));
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut child = Command::new(binary())
+        .args(["hook", "bridge-pull", "--host", "codex", "--socket"])
+        .arg(&absent)
+        .env("XDG_STATE_HOME", root.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"{\"protocol\":\"bridge.pull.v1\"}\n")
+        .await
+        .unwrap();
+    let output = child.wait_with_output().await.unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty() && output.stderr.is_empty());
+    assert!(!root.path().join("agent-quota").exists());
+}
+
+/// Bridge Pull refuses oversize UTF-8 text without truncating or advancing the
+/// cookie, and bounds a slow service read by the request deadline.
+#[tokio::test]
+async fn hook_bridge_pull_enforces_byte_budget_and_deadline() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = root.path().join("q.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let server = spawn_service(
+        listener,
+        vec![
+            ("pace_capacity", pace_capacity_reply("steady", 63.0)),
+            ("pace_capacity", pace_capacity_reply("steady", 63.0)),
+            ("pace_capacity", pace_capacity_reply("steady", 70.0)),
+        ],
+    );
+    let first_request = pull_request("deliver", "codex", "s1");
+    let first = bridge_pull(root.path(), "codex", &socket, &first_request).await;
+    let full_text = pull_item(&first, "quota.capacity").to_owned();
+    let q63 = first["cookie"].as_str().unwrap().to_owned();
+    assert_quota_cookie(&q63);
+    let full_bytes = full_text.len();
+    let full_chars = full_text.chars().count();
+    assert!(
+        full_bytes > full_chars,
+        "fixture header carries multibyte text"
+    );
+    let exact_bytes = u32::try_from(full_bytes).unwrap();
+    let mut exact_request = pull_request("deliver", "codex", "s1");
+    exact_request["max_bytes"] = json!(exact_bytes);
+    let exact = bridge_pull(root.path(), "codex", &socket, &exact_request).await;
+    assert_eq!(pull_item(&exact, "quota.capacity"), full_text);
+    assert_eq!(exact["cookie"], q63.as_str());
+    let mut overflow_request = pull_request("deliver", "codex", "s1");
+    overflow_request["max_bytes"] = json!(exact_bytes - 1);
+    overflow_request["last_delivered"] = json!({"cookie": q63, "same_context": true});
+    let overflow = bridge_pull(root.path(), "codex", &socket, &overflow_request).await;
+    assert_pull_unavailable(&overflow, "budget_exceeded");
+    let absent = root.path().join("absent.sock");
+    let mut notice_overflow = pull_request("deliver", "codex", "s1");
+    notice_overflow["max_bytes"] = json!(10);
+    notice_overflow["last_delivered"] = json!({"cookie": q63, "same_context": false});
+    let notice_overflow = bridge_pull(root.path(), "codex", &absent, &notice_overflow).await;
+    assert_pull_unavailable(&notice_overflow, "budget_exceeded");
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+    let slow_socket = root.path().join("slow.sock");
+    let slow_listener = tokio::net::UnixListener::bind(&slow_socket).unwrap();
+    std::fs::set_permissions(&slow_socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let slow = tokio::spawn(async move {
+        let (stream, _) = slow_listener.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        drop(stream);
+    });
+    let mut deadline_request = pull_request("deliver", "codex", "s1");
+    deadline_request["deadline_ms"] = json!(50);
+    deadline_request["last_delivered"] = json!({"cookie": q63, "same_context": false});
+    let timed = tokio::time::timeout(
+        Duration::from_secs(2),
+        bridge_pull(root.path(), "codex", &slow_socket, &deadline_request),
+    )
+    .await
+    .expect("bridge-pull deadline");
+    let notice = pull_item(&timed, "quota.unavailable");
+    assert_pull_outage_text(notice);
+    assert_eq!(timed["cookie"], "u");
+    slow.abort();
+    assert!(!root.path().join("agent-quota").exists());
 }
 
 /// Runs the real `priority` CLI against the test service and returns its exit code and JSON.
