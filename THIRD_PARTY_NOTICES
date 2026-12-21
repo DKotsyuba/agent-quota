@@ -12,7 +12,7 @@ edit it by hand.
 
 - libsqlite3-sys bundles the SQLite C amalgamation, which is in the public domain (https://sqlite.org/copyright.html). The crate itself is covered by its license text below.
 
-## Packages (110)
+## Packages (111)
 
 - agent-mcp-delivery 0.1.0 (MIT) [1]
 - agent-mcp-fs 0.1.0 (MIT) [1]
@@ -24,106 +24,107 @@ edit it by hand.
 - bitflags 2.13.2 (MIT OR Apache-2.0) [4] [5]
 - block-buffer 0.10.4 (MIT OR Apache-2.0) [6] [7]
 - block-buffer 0.12.1 (MIT OR Apache-2.0) [6] [8]
-- bytes 1.12.1 (MIT) [9]
-- cfg-if 1.0.5 (MIT OR Apache-2.0) [4] [10]
-- chrono 0.4.45 (MIT OR Apache-2.0) [11]
-- clap 4.6.7 (MIT OR Apache-2.0) [12] [3]
-- clap_builder 4.6.7 (MIT OR Apache-2.0) [12] [3]
-- clap_derive 4.6.7 (MIT OR Apache-2.0) [12] [3]
-- clap_lex 1.1.1 (MIT OR Apache-2.0) [12] [3]
+- bridge-protocol 0.10.3 (MIT) [9]
+- bytes 1.12.1 (MIT) [10]
+- cfg-if 1.0.5 (MIT OR Apache-2.0) [4] [11]
+- chrono 0.4.45 (MIT OR Apache-2.0) [12]
+- clap 4.6.7 (MIT OR Apache-2.0) [13] [3]
+- clap_builder 4.6.7 (MIT OR Apache-2.0) [13] [3]
+- clap_derive 4.6.7 (MIT OR Apache-2.0) [13] [3]
+- clap_lex 1.1.1 (MIT OR Apache-2.0) [13] [3]
 - colorchoice 1.0.5 (MIT OR Apache-2.0) [2] [3]
-- const-oid 0.10.2 (Apache-2.0 OR MIT) [6] [13]
-- core-foundation-sys 0.8.7 (MIT OR Apache-2.0) [4] [14]
-- cpufeatures 0.2.17 (MIT OR Apache-2.0) [6] [15]
-- cpufeatures 0.3.1 (MIT OR Apache-2.0) [6] [13]
-- crypto-common 0.1.7 (MIT OR Apache-2.0) [6] [16]
-- crypto-common 0.2.2 (MIT OR Apache-2.0) [6] [17]
-- digest 0.10.7 (MIT OR Apache-2.0) [6] [18]
-- digest 0.11.3 (MIT OR Apache-2.0) [6] [19]
-- dyn-clone 1.0.20 (MIT OR Apache-2.0) [20] [21]
-- equivalent 1.0.3 (Apache-2.0 OR MIT) [4] [22]
-- errno 0.3.14 (MIT OR Apache-2.0) [4] [23]
-- fallible-iterator 0.3.0 (MIT/Apache-2.0) [2] [24]
-- fallible-streaming-iterator 0.1.9 (MIT/Apache-2.0) [2] [25]
-- fastrand 2.5.0 (Apache-2.0 OR MIT) [4] [21]
-- foldhash 0.2.0 (Zlib) [26]
-- fs2 0.4.3 (MIT/Apache-2.0) [4] [27]
-- futures 0.3.34 (MIT OR Apache-2.0) [28] [29]
-- futures-channel 0.3.34 (MIT OR Apache-2.0) [28] [29]
-- futures-core 0.3.34 (MIT OR Apache-2.0) [28] [29]
-- futures-executor 0.3.34 (MIT OR Apache-2.0) [28] [29]
-- futures-io 0.3.34 (MIT OR Apache-2.0) [28] [29]
-- futures-macro 0.3.34 (MIT OR Apache-2.0) [28] [29]
-- futures-sink 0.3.34 (MIT OR Apache-2.0) [28] [29]
-- futures-task 0.3.34 (MIT OR Apache-2.0) [28] [29]
-- futures-util 0.3.34 (MIT OR Apache-2.0) [28] [29]
-- generic-array 0.14.7 (MIT) [30]
-- getrandom 0.4.3 (MIT OR Apache-2.0) [31] [32]
-- hashbrown 0.17.1 (MIT OR Apache-2.0) [4] [33]
-- hashlink 0.12.2 (MIT OR Apache-2.0) [34] [35]
-- heck 0.5.0 (MIT OR Apache-2.0) [4] [27]
-- hybrid-array 0.4.15 (MIT OR Apache-2.0) [6] [36]
-- iana-time-zone 0.1.65 (MIT OR Apache-2.0) [37] [38]
-- indexmap 2.14.2 (Apache-2.0 OR MIT) [4] [39]
+- const-oid 0.10.2 (Apache-2.0 OR MIT) [6] [14]
+- core-foundation-sys 0.8.7 (MIT OR Apache-2.0) [4] [15]
+- cpufeatures 0.2.17 (MIT OR Apache-2.0) [6] [16]
+- cpufeatures 0.3.1 (MIT OR Apache-2.0) [6] [14]
+- crypto-common 0.1.7 (MIT OR Apache-2.0) [6] [17]
+- crypto-common 0.2.2 (MIT OR Apache-2.0) [6] [18]
+- digest 0.10.7 (MIT OR Apache-2.0) [6] [19]
+- digest 0.11.3 (MIT OR Apache-2.0) [6] [20]
+- dyn-clone 1.0.20 (MIT OR Apache-2.0) [21] [22]
+- equivalent 1.0.3 (Apache-2.0 OR MIT) [4] [23]
+- errno 0.3.14 (MIT OR Apache-2.0) [4] [24]
+- fallible-iterator 0.3.0 (MIT/Apache-2.0) [2] [25]
+- fallible-streaming-iterator 0.1.9 (MIT/Apache-2.0) [2] [26]
+- fastrand 2.5.0 (Apache-2.0 OR MIT) [4] [22]
+- foldhash 0.2.0 (Zlib) [27]
+- fs2 0.4.3 (MIT/Apache-2.0) [4] [28]
+- futures 0.3.34 (MIT OR Apache-2.0) [29] [30]
+- futures-channel 0.3.34 (MIT OR Apache-2.0) [29] [30]
+- futures-core 0.3.34 (MIT OR Apache-2.0) [29] [30]
+- futures-executor 0.3.34 (MIT OR Apache-2.0) [29] [30]
+- futures-io 0.3.34 (MIT OR Apache-2.0) [29] [30]
+- futures-macro 0.3.34 (MIT OR Apache-2.0) [29] [30]
+- futures-sink 0.3.34 (MIT OR Apache-2.0) [29] [30]
+- futures-task 0.3.34 (MIT OR Apache-2.0) [29] [30]
+- futures-util 0.3.34 (MIT OR Apache-2.0) [29] [30]
+- generic-array 0.14.7 (MIT) [31]
+- getrandom 0.4.3 (MIT OR Apache-2.0) [32] [33]
+- hashbrown 0.17.1 (MIT OR Apache-2.0) [4] [34]
+- hashlink 0.12.2 (MIT OR Apache-2.0) [35] [36]
+- heck 0.5.0 (MIT OR Apache-2.0) [4] [28]
+- hybrid-array 0.4.15 (MIT OR Apache-2.0) [6] [37]
+- iana-time-zone 0.1.65 (MIT OR Apache-2.0) [38] [39]
+- indexmap 2.14.2 (Apache-2.0 OR MIT) [4] [40]
 - is_terminal_polyfill 1.70.2 (MIT OR Apache-2.0) [2] [3]
-- itoa 1.0.18 (MIT OR Apache-2.0) [20] [21]
-- libc 0.2.191 (MIT OR Apache-2.0) [20] [40]
-- libsqlite3-sys 0.39.1 (MIT) [41]
-- linux-raw-sys 0.12.1 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT) [42] [4] [43] [21]
-- memchr 2.8.3 (Unlicense OR MIT) [44] [45] [46]
+- itoa 1.0.18 (MIT OR Apache-2.0) [21] [22]
+- libc 0.2.191 (MIT OR Apache-2.0) [21] [41]
+- libsqlite3-sys 0.39.1 (MIT) [42]
+- linux-raw-sys 0.12.1 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT) [43] [4] [44] [22]
+- memchr 2.8.3 (Unlicense OR MIT) [45] [46] [47]
 - memo-map 0.3.4 (Apache-2.0) [4]
 - minijinja 2.24.0 (Apache-2.0) [4]
-- mio 1.2.4 (MIT) [47]
-- nix 0.31.3 (MIT) [48]
+- mio 1.2.4 (MIT) [48]
+- nix 0.31.3 (MIT) [49]
 - num-traits 0.2.19 (MIT OR Apache-2.0) [4] [5]
-- once_cell 1.21.4 (MIT OR Apache-2.0) [4] [21]
-- pastey 0.2.3 (MIT OR Apache-2.0) [20] [21]
-- pin-project-lite 0.2.19 (Apache-2.0 OR MIT) [49] [21]
-- proc-macro2 1.0.107 (MIT OR Apache-2.0) [20] [21]
-- process-wrap 10.0.1 (Apache-2.0 OR MIT) [50] [20] [21]
-- quote 1.0.47 (MIT OR Apache-2.0) [20] [21]
-- ref-cast 1.0.27 (MIT OR Apache-2.0) [20] [21]
-- ref-cast-impl 1.0.27 (MIT OR Apache-2.0) [20] [21]
-- rmcp 3.9.0 (Apache-2.0) [51]
-- rusqlite 0.41.1 (MIT) [41]
-- rustix 1.1.6 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT) [52] [4] [43] [21]
-- schemars 1.2.3 (MIT) [53]
-- schemars_derive 1.2.3 (MIT) [53]
-- serde 1.0.230 (MIT OR Apache-2.0) [20] [21]
-- serde_core 1.0.230 (MIT OR Apache-2.0) [20] [21]
-- serde_derive 1.0.230 (MIT OR Apache-2.0) [20] [21]
-- serde_derive_internals 0.30.0 (MIT OR Apache-2.0) [20] [21]
-- serde_json 1.0.157 (MIT OR Apache-2.0) [20] [21]
+- once_cell 1.21.4 (MIT OR Apache-2.0) [4] [22]
+- pastey 0.2.3 (MIT OR Apache-2.0) [21] [22]
+- pin-project-lite 0.2.19 (Apache-2.0 OR MIT) [50] [22]
+- proc-macro2 1.0.107 (MIT OR Apache-2.0) [21] [22]
+- process-wrap 10.0.1 (Apache-2.0 OR MIT) [51] [21] [22]
+- quote 1.0.47 (MIT OR Apache-2.0) [21] [22]
+- ref-cast 1.0.27 (MIT OR Apache-2.0) [21] [22]
+- ref-cast-impl 1.0.27 (MIT OR Apache-2.0) [21] [22]
+- rmcp 3.9.0 (Apache-2.0) [52]
+- rusqlite 0.41.1 (MIT) [42]
+- rustix 1.1.6 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT) [53] [4] [44] [22]
+- schemars 1.2.3 (MIT) [54]
+- schemars_derive 1.2.3 (MIT) [54]
+- serde 1.0.230 (MIT OR Apache-2.0) [21] [22]
+- serde_core 1.0.230 (MIT OR Apache-2.0) [21] [22]
+- serde_derive 1.0.230 (MIT OR Apache-2.0) [21] [22]
+- serde_derive_internals 0.30.0 (MIT OR Apache-2.0) [21] [22]
+- serde_json 1.0.157 (MIT OR Apache-2.0) [21] [22]
 - serde_spanned 0.6.9 (MIT OR Apache-2.0) [2] [3]
-- sha2 0.10.9 (MIT OR Apache-2.0) [6] [54]
-- sha2 0.11.1 (MIT OR Apache-2.0) [6] [55]
-- signal-hook-registry 1.4.8 (MIT OR Apache-2.0) [4] [56]
-- slab 0.4.12 (MIT) [57]
-- smallvec 1.16.4 (MIT OR Apache-2.0) [4] [58]
-- socket2 0.6.5 (MIT OR Apache-2.0) [4] [10]
-- strsim 0.11.1 (MIT) [59]
-- syn 2.0.119 (MIT OR Apache-2.0) [20] [21]
-- syn 3.0.9 (MIT OR Apache-2.0) [20] [21]
-- tempfile 3.27.0 (MIT OR Apache-2.0) [4] [60]
-- thiserror 2.0.21 (MIT OR Apache-2.0) [20] [21]
-- thiserror-impl 2.0.21 (MIT OR Apache-2.0) [20] [21]
-- tokio 1.54.1 (MIT) [61]
-- tokio-macros 2.7.2 (MIT) [62]
-- tokio-stream 0.1.19 (MIT) [61]
-- tokio-util 0.7.20 (MIT) [61]
+- sha2 0.10.9 (MIT OR Apache-2.0) [6] [55]
+- sha2 0.11.1 (MIT OR Apache-2.0) [6] [56]
+- signal-hook-registry 1.4.8 (MIT OR Apache-2.0) [4] [57]
+- slab 0.4.12 (MIT) [58]
+- smallvec 1.16.4 (MIT OR Apache-2.0) [4] [59]
+- socket2 0.6.5 (MIT OR Apache-2.0) [4] [11]
+- strsim 0.11.1 (MIT) [60]
+- syn 2.0.119 (MIT OR Apache-2.0) [21] [22]
+- syn 3.0.9 (MIT OR Apache-2.0) [21] [22]
+- tempfile 3.27.0 (MIT OR Apache-2.0) [4] [61]
+- thiserror 2.0.21 (MIT OR Apache-2.0) [21] [22]
+- thiserror-impl 2.0.21 (MIT OR Apache-2.0) [21] [22]
+- tokio 1.54.1 (MIT) [62]
+- tokio-macros 2.7.2 (MIT) [63]
+- tokio-stream 0.1.19 (MIT) [62]
+- tokio-util 0.7.20 (MIT) [62]
 - toml 0.8.23 (MIT OR Apache-2.0) [2] [3]
 - toml_datetime 0.6.11 (MIT OR Apache-2.0) [2] [3]
 - toml_edit 0.22.27 (MIT OR Apache-2.0) [2] [3]
 - toml_write 0.1.2 (MIT OR Apache-2.0) [2] [3]
-- tracing 0.1.44 (MIT) [63]
-- tracing-attributes 0.1.31 (MIT) [63]
-- tracing-core 0.1.36 (MIT) [63]
-- typenum 1.20.1 (MIT OR Apache-2.0) [64] [65] [66]
-- unicode-ident 1.0.27 ((MIT OR Apache-2.0) AND Unicode-3.0) [20] [21] [67]
-- utf8parse 0.2.2 (Apache-2.0 OR MIT) [20] [68]
-- uuid 1.29.0 (Apache-2.0 OR MIT) [4] [69]
-- winnow 0.7.15 (MIT) [70]
-- zmij 1.0.23 (MIT) [21]
+- tracing 0.1.44 (MIT) [64]
+- tracing-attributes 0.1.31 (MIT) [64]
+- tracing-core 0.1.36 (MIT) [64]
+- typenum 1.20.1 (MIT OR Apache-2.0) [65] [66] [67]
+- unicode-ident 1.0.27 ((MIT OR Apache-2.0) AND Unicode-3.0) [21] [22] [68]
+- utf8parse 0.2.2 (Apache-2.0 OR MIT) [21] [69]
+- uuid 1.29.0 (Apache-2.0 OR MIT) [4] [70]
+- winnow 0.7.15 (MIT) [71]
+- zmij 1.0.23 (MIT) [22]
 
 ## License texts
 
@@ -869,7 +870,31 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-### [9] used by: bytes 1.12.1
+### [9] used by: bridge-protocol 0.10.3
+
+MIT License
+
+Copyright (c) 2026 Denis Kotsyuba and Agent Bridge contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+### [10] used by: bytes 1.12.1
 
 Copyright (c) 2018 Carl Lerche
 
@@ -897,7 +922,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-### [10] used by: cfg-if 1.0.5, socket2 0.6.5
+### [11] used by: cfg-if 1.0.5, socket2 0.6.5
 
 Copyright (c) 2014 Alex Crichton
 
@@ -925,7 +950,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-### [11] used by: chrono 0.4.45
+### [12] used by: chrono 0.4.45
 
 Rust-chrono is dual-licensed under The MIT License [1] and
 Apache 2.0 License [2]. Copyright (c) 2014--2026, Kang Seonghoon and
@@ -1167,7 +1192,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ~~~~
 
-### [12] used by: clap 4.6.7, clap_builder 4.6.7, clap_derive 4.6.7, clap_lex 1.1.1
+### [13] used by: clap 4.6.7, clap_builder 4.6.7, clap_derive 4.6.7, clap_lex 1.1.1
 
                                  Apache License
                            Version 2.0, January 2004
@@ -1371,7 +1396,7 @@ limitations under the License.
    See the License for the specific language governing permissions and
    limitations under the License.
 
-### [13] used by: const-oid 0.10.2, cpufeatures 0.3.1
+### [14] used by: const-oid 0.10.2, cpufeatures 0.3.1
 
 Copyright (c) 2020-2026 The RustCrypto Project Developers
 
@@ -1399,7 +1424,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-### [14] used by: core-foundation-sys 0.8.7
+### [15] used by: core-foundation-sys 0.8.7
 
 Copyright (c) 2012-2013 Mozilla Foundation
 
@@ -1427,7 +1452,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-### [15] used by: cpufeatures 0.2.17
+### [16] used by: cpufeatures 0.2.17
 
 Copyright (c) 2020-2025 The RustCrypto Project Developers
 
@@ -1455,7 +1480,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-### [16] used by: crypto-common 0.1.7
+### [17] used by: crypto-common 0.1.7
 
 Copyright (c) 2021 RustCrypto Developers
 
@@ -1483,7 +1508,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-### [17] used by: crypto-common 0.2.2
+### [18] used by: crypto-common 0.2.2
 
 Copyright (c) 2021-2026 RustCrypto Developers
 
@@ -1511,7 +1536,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-### [18] used by: digest 0.10.7
+### [19] used by: digest 0.10.7
 
 Copyright (c) 2017 Artyom Pavlov
 
@@ -1539,7 +1564,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-### [19] used by: digest 0.11.3
+### [20] used by: digest 0.11.3
 
 Copyright (c) 2017-2025 RustCrypto Developers
 Copyright (c) 2017 Artyom Pavlov
@@ -1568,7 +1593,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-### [20] used by: dyn-clone 1.0.20, itoa 1.0.18, libc 0.2.191, pastey 0.2.3, proc-macro2 1.0.107, process-wrap 10.0.1, quote 1.0.47, ref-cast 1.0.27, ref-cast-impl 1.0.27, serde 1.0.230, serde_core 1.0.230, serde_derive 1.0.230, serde_derive_internals 0.30.0, serde_json 1.0.157, syn 2.0.119, syn 3.0.9, thiserror 2.0.21, thiserror-impl 2.0.21, unicode-ident 1.0.27, utf8parse 0.2.2
+### [21] used by: dyn-clone 1.0.20, itoa 1.0.18, libc 0.2.191, pastey 0.2.3, proc-macro2 1.0.107, process-wrap 10.0.1, quote 1.0.47, ref-cast 1.0.27, ref-cast-impl 1.0.27, serde 1.0.230, serde_core 1.0.230, serde_derive 1.0.230, serde_derive_internals 0.30.0, serde_json 1.0.157, syn 2.0.119, syn 3.0.9, thiserror 2.0.21, thiserror-impl 2.0.21, unicode-ident 1.0.27, utf8parse 0.2.2
 
                               Apache License
                         Version 2.0, January 2004
@@ -1747,7 +1772,7 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 
 END OF TERMS AND CONDITIONS
 
-### [21] used by: dyn-clone 1.0.20, fastrand 2.5.0, itoa 1.0.18, linux-raw-sys 0.12.1, once_cell 1.21.4, pastey 0.2.3, pin-project-lite 0.2.19, proc-macro2 1.0.107, process-wrap 10.0.1, quote 1.0.47, ref-cast 1.0.27, ref-cast-impl 1.0.27, rustix 1.1.6, serde 1.0.230, serde_core 1.0.230, serde_derive 1.0.230, serde_derive_internals 0.30.0, serde_json 1.0.157, syn 2.0.119, syn 3.0.9, thiserror 2.0.21, thiserror-impl 2.0.21, unicode-ident 1.0.27, zmij 1.0.23
+### [22] used by: dyn-clone 1.0.20, fastrand 2.5.0, itoa 1.0.18, linux-raw-sys 0.12.1, once_cell 1.21.4, pastey 0.2.3, pin-project-lite 0.2.19, proc-macro2 1.0.107, process-wrap 10.0.1, quote 1.0.47, ref-cast 1.0.27, ref-cast-impl 1.0.27, rustix 1.1.6, serde 1.0.230, serde_core 1.0.230, serde_derive 1.0.230, serde_derive_internals 0.30.0, serde_json 1.0.157, syn 2.0.119, syn 3.0.9, thiserror 2.0.21, thiserror-impl 2.0.21, unicode-ident 1.0.27, zmij 1.0.23
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -1773,7 +1798,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-### [22] used by: equivalent 1.0.3
+### [23] used by: equivalent 1.0.3
 
 Copyright (c) 2016--2023
 
@@ -1801,7 +1826,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-### [23] used by: errno 0.3.14
+### [24] used by: errno 0.3.14
 
 Copyright (c) 2014 Chris Wong
 
@@ -1829,7 +1854,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-### [24] used by: fallible-iterator 0.3.0
+### [25] used by: fallible-iterator 0.3.0
 
 Copyright (c) 2015 The rust-openssl-verify Developers
 
@@ -1851,7 +1876,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-### [25] used by: fallible-streaming-iterator 0.1.9
+### [26] used by: fallible-streaming-iterator 0.1.9
 
 Copyright (c) 2016 The fallible-streaming-iterator Developers
 
@@ -1873,7 +1898,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-### [26] used by: foldhash 0.2.0
+### [27] used by: foldhash 0.2.0
 
 Copyright (c) 2024 Orson Peters
 
@@ -1895,7 +1920,7 @@ the following restrictions:
 
 3. This notice may not be removed or altered from any source distribution.
 
-### [27] used by: fs2 0.4.3, heck 0.5.0
+### [28] used by: fs2 0.4.3, heck 0.5.0
 
 Copyright (c) 2015 The Rust Project Developers
 
@@ -1923,7 +1948,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-### [28] used by: futures 0.3.34, futures-channel 0.3.34, futures-core 0.3.34, futures-executor 0.3.34, futures-io 0.3.34, futures-macro 0.3.34, futures-sink 0.3.34, futures-task 0.3.34, futures-util 0.3.34
+### [29] used by: futures 0.3.34, futures-channel 0.3.34, futures-core 0.3.34, futures-executor 0.3.34, futures-io 0.3.34, futures-macro 0.3.34, futures-sink 0.3.34, futures-task 0.3.34, futures-util 0.3.34
 
                               Apache License
                         Version 2.0, January 2004
@@ -2128,7 +2153,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-### [29] used by: futures 0.3.34, futures-channel 0.3.34, futures-core 0.3.34, futures-executor 0.3.34, futures-io 0.3.34, futures-macro 0.3.34, futures-sink 0.3.34, futures-task 0.3.34, futures-util 0.3.34
+### [30] used by: futures 0.3.34, futures-channel 0.3.34, futures-core 0.3.34, futures-executor 0.3.34, futures-io 0.3.34, futures-macro 0.3.34, futures-sink 0.3.34, futures-task 0.3.34, futures-util 0.3.34
 
 Copyright (c) 2016 Alex Crichton
 Copyright (c) 2017 The Tokio Authors
@@ -2157,7 +2182,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-### [30] used by: generic-array 0.14.7
+### [31] used by: generic-array 0.14.7
 
 The MIT License (MIT)
 
@@ -2181,7 +2206,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-### [31] used by: getrandom 0.4.3
+### [32] used by: getrandom 0.4.3
 
                               Apache License
                         Version 2.0, January 2004
@@ -2385,7 +2410,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-### [32] used by: getrandom 0.4.3
+### [33] used by: getrandom 0.4.3
 
 Copyright (c) 2018-2026 The rust-random Project Developers
 Copyright (c) 2014 The Rust Project Developers
@@ -2414,7 +2439,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-### [33] used by: hashbrown 0.17.1
+### [34] used by: hashbrown 0.17.1
 
 Copyright (c) 2016 Amanieu d'Antras
 
@@ -2442,7 +2467,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-### [34] used by: hashlink 0.12.2
+### [35] used by: hashlink 0.12.2
 
                               Apache License
                         Version 2.0, January 2004
@@ -2646,7 +2671,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-### [35] used by: hashlink 0.12.2
+### [36] used by: hashlink 0.12.2
 
 This work is derived in part from the `linked-hash-map` crate, Copyright (c)
 2015 The Rust Project Developers
@@ -2675,7 +2700,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-### [36] used by: hybrid-array 0.4.15
+### [37] used by: hybrid-array 0.4.15
 
 Copyright (c) 2022-2026 The RustCrypto Project Developers
 
@@ -2703,7 +2728,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-### [37] used by: iana-time-zone 0.1.65
+### [38] used by: iana-time-zone 0.1.65
 
                               Apache License
                         Version 2.0, January 2004
@@ -2907,7 +2932,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-### [38] used by: iana-time-zone 0.1.65
+### [39] used by: iana-time-zone 0.1.65
 
 Copyright (c) 2020 Andrew D. Straw
 
@@ -2935,7 +2960,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-### [39] used by: indexmap 2.14.2
+### [40] used by: indexmap 2.14.2
 
 Copyright (c) 2016--2017
 
@@ -2963,7 +2988,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-### [40] used by: libc 0.2.191
+### [41] used by: libc 0.2.191
 
 Copyright (c) The Rust Project Developers
 
@@ -2991,7 +3016,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-### [41] used by: libsqlite3-sys 0.39.1, rusqlite 0.41.1
+### [42] used by: libsqlite3-sys 0.39.1, rusqlite 0.41.1
 
 Copyright (c) 2014 The rusqlite developers
 
@@ -3013,7 +3038,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-### [42] used by: linux-raw-sys 0.12.1
+### [43] used by: linux-raw-sys 0.12.1
 
 Short version for non-lawyers:
 
@@ -3045,7 +3070,7 @@ is licensed under:
 
 at your option.
 
-### [43] used by: linux-raw-sys 0.12.1, rustix 1.1.6
+### [44] used by: linux-raw-sys 0.12.1, rustix 1.1.6
 
 
                                  Apache License
@@ -3267,13 +3292,13 @@ prospectively choose to deem waived or otherwise exclude such Section(s) of
 the License, but only in their entirety and only with respect to the Combined
 Software.
 
-### [44] used by: memchr 2.8.3
+### [45] used by: memchr 2.8.3
 
 This project is dual-licensed under the Unlicense and MIT licenses.
 
 You may use this code under the terms of either license.
 
-### [45] used by: memchr 2.8.3
+### [46] used by: memchr 2.8.3
 
 The MIT License (MIT)
 
@@ -3297,7 +3322,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-### [46] used by: memchr 2.8.3
+### [47] used by: memchr 2.8.3
 
 This is free and unencumbered software released into the public domain.
 
@@ -3324,7 +3349,7 @@ OTHER DEALINGS IN THE SOFTWARE.
 
 For more information, please refer to <http://unlicense.org/>
 
-### [47] used by: mio 1.2.4
+### [48] used by: mio 1.2.4
 
 Copyright (c) 2014 Carl Lerche and other MIO contributors
 
@@ -3346,7 +3371,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-### [48] used by: nix 0.31.3
+### [49] used by: nix 0.31.3
 
 The MIT License (MIT)
 
@@ -3370,7 +3395,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-### [49] used by: pin-project-lite 0.2.19
+### [50] used by: pin-project-lite 0.2.19
 
 
                                  Apache License
@@ -3550,7 +3575,7 @@ THE SOFTWARE.
 
    END OF TERMS AND CONDITIONS
 
-### [50] used by: process-wrap 10.0.1
+### [51] used by: process-wrap 10.0.1
 
 Short version for non-lawyers:
 
@@ -3582,7 +3607,7 @@ adapted from the Windows™ version of the new() method in watchexec at
 src/process.rs, copyright Matt Green, licensed under Apache 2.0 only.
 <https://github.com/watchexec/watchexec/blob/07974e0d1411e79e653a5a5f610f923834628038/lib/src/process.rs#L305-L393>
 
-### [51] used by: rmcp 3.9.0
+### [52] used by: rmcp 3.9.0
 
 The MCP project is undergoing a licensing transition from the MIT License to the Apache License, Version 2.0 ("Apache-2.0"). All new code and specification contributions to the project are licensed under Apache-2.0. Documentation contributions (excluding specifications) are licensed under CC-BY-4.0.
 
@@ -3801,7 +3826,7 @@ Documentation in this project (excluding specifications) is licensed under
 CC-BY-4.0. See https://creativecommons.org/licenses/by/4.0/legalcode for
 the full license text.
 
-### [52] used by: rustix 1.1.6
+### [53] used by: rustix 1.1.6
 
 Short version for non-lawyers:
 
@@ -3833,7 +3858,7 @@ is licensed under:
 
 at your option.
 
-### [53] used by: schemars 1.2.3, schemars_derive 1.2.3
+### [54] used by: schemars 1.2.3, schemars_derive 1.2.3
 
 MIT License
 
@@ -3857,7 +3882,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-### [54] used by: sha2 0.10.9
+### [55] used by: sha2 0.10.9
 
 Copyright (c) 2006-2009 Graydon Hoare
 Copyright (c) 2009-2013 Mozilla Foundation
@@ -3887,7 +3912,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-### [55] used by: sha2 0.11.1
+### [56] used by: sha2 0.11.1
 
 Copyright (c) 2016-2026 The RustCrypto Project Developers
 Copyright (c) 2016 Artyom Pavlov
@@ -3918,7 +3943,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-### [56] used by: signal-hook-registry 1.4.8
+### [57] used by: signal-hook-registry 1.4.8
 
 Copyright (c) 2017 tokio-jsonrpc developers
 
@@ -3946,7 +3971,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-### [57] used by: slab 0.4.12
+### [58] used by: slab 0.4.12
 
 Copyright (c) 2019 Carl Lerche
 
@@ -3974,7 +3999,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-### [58] used by: smallvec 1.16.4
+### [59] used by: smallvec 1.16.4
 
 Copyright (c) 2018 The Servo Project Developers
 
@@ -4002,7 +4027,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-### [59] used by: strsim 0.11.1
+### [60] used by: strsim 0.11.1
 
 The MIT License (MIT)
 
@@ -4028,7 +4053,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-### [60] used by: tempfile 3.27.0
+### [61] used by: tempfile 3.27.0
 
 Copyright (c) 2015 Steven Allen
 
@@ -4056,7 +4081,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-### [61] used by: tokio 1.54.1, tokio-stream 0.1.19, tokio-util 0.7.20
+### [62] used by: tokio 1.54.1, tokio-stream 0.1.19, tokio-util 0.7.20
 
 MIT License
 
@@ -4080,7 +4105,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-### [62] used by: tokio-macros 2.7.2
+### [63] used by: tokio-macros 2.7.2
 
 MIT License
 
@@ -4105,7 +4130,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-### [63] used by: tracing 0.1.44, tracing-attributes 0.1.31, tracing-core 0.1.36
+### [64] used by: tracing 0.1.44, tracing-attributes 0.1.31, tracing-core 0.1.36
 
 Copyright (c) 2019 Tokio Contributors
 
@@ -4133,11 +4158,11 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-### [64] used by: typenum 1.20.1
+### [65] used by: typenum 1.20.1
 
 MIT OR Apache-2.0
 
-### [65] used by: typenum 1.20.1
+### [66] used by: typenum 1.20.1
 
                               Apache License
                         Version 2.0, January 2004
@@ -4341,7 +4366,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-### [66] used by: typenum 1.20.1
+### [67] used by: typenum 1.20.1
 
 The MIT License (MIT)
 
@@ -4365,7 +4390,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-### [67] used by: unicode-ident 1.0.27
+### [68] used by: unicode-ident 1.0.27
 
 UNICODE LICENSE V3
 
@@ -4407,7 +4432,7 @@ not be used in advertising or otherwise to promote the sale, use or other
 dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
 
-### [68] used by: utf8parse 0.2.2
+### [69] used by: utf8parse 0.2.2
 
 Copyright (c) 2016 Joe Wilm
 
@@ -4435,7 +4460,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-### [69] used by: uuid 1.29.0
+### [70] used by: uuid 1.29.0
 
 Copyright (c) 2014 The Rust Project Developers
 Copyright (c) 2018 Ashley Mannix, Christopher Armstrong, Dylan DPC, Hunar Roop Kahlon
@@ -4464,7 +4489,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-### [70] used by: winnow 0.7.15
+### [71] used by: winnow 0.7.15
 
 Permission is hereby granted, free of charge, to any person obtaining
 a copy of this software and associated documentation files (the
