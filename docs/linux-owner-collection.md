@@ -61,6 +61,23 @@ diagnostics in a timer, deploy the matching binary and its exported
 `collectors/claude.sh` and `systemd/agent-quota-owner-collect.sh` to the configured
 locations. The next normal timer run reports the result without logging the response.
 
+When a scheduled `claude-oauth-usage` probe reports `claude_usage_rate_limited`
+(HTTP 429), the launcher reports that failure and records when this provider and
+account can probe again. The cooldown is about 15 minutes after the first 429,
+30 minutes after the second, and at most 60 minutes after further 429s, with up
+to 30 seconds subtracted as jitter. The existing five-minute timer resumes
+probing on its first run at or after the deadline. Earlier runs log
+`quota owner collection: Claude usage cooldown active` and exit successfully
+before probing, reading credentials or submitting anything to the service.
+Manually starting the same systemd collection unit observes the same cooldown,
+and automatic OAuth renewal waits for the next eligible probe.
+The last reported failure stays visible according to the existing service rules.
+The launcher updates the private cooldown file under the shared lock. It clears
+the file after a successful ingest and discards malformed records, implausible
+future deadlines and records over an hour past due. Other accounts and failure
+codes follow their regular schedules. Redemption and its follow-up probe can
+still run during a cooldown.
+
 For a Claude login, `refresh_oauth = true` in the source's `[sources.harness]`
 lets the probe renew a token near expiry through one isolated print-mode turn of
 the configured Claude CLI (see
@@ -69,8 +86,13 @@ as the credential owner, so `AQ_PROBE_PATH` and `AQ_PROBE_OS_HOME` must suit tha
 CLI; the probe's private home holds its working and temporary directories, the
 single-flight lock and the attempt ledger. The probe env file needs no other
 change. The CLI writes the login store itself; Quota does not change its owner
-or mode. A renewal adds at most 90 seconds to a probe, well inside the unit's
-15-minute deadline.
+or mode. A renewal first runs two qualification probes (`--version` and
+`--help`, 5 seconds each) and then the 90-second print turn, so the deadlines
+total 100 seconds. Each of the three child processes also gets process-group
+cleanup, bounded at about 6 seconds in the worst case (a 250 ms termination
+grace, up to 2 seconds to settle after the kill, a settle check of up to
+2 seconds and a 2-second reap wait). A renewal therefore adds at most about
+120 seconds to a probe, well inside the unit's 15-minute deadline.
 Collection continues automatically even after an interrupted probe or lost
 ingest acknowledgement. An older ingest may therefore finish after a later
 probe, or a collector may outlive an abnormal termination. This can temporarily
@@ -136,9 +158,15 @@ until an operator intervened:
 
 One deadline covers the whole run: `TimeoutStartSec=20min`. After the lock the
 launcher claims only if 660 seconds still fit: three claim calls with pauses
-(19 s), a Claude credential renewal (95 s), the redemption script's upper limit
+(19 s), a Claude credential renewal, the redemption script's upper limit
 (300 s) with process cleanup (5 s), the report attempts (160 s), the pause after
-a failed run (30 s) and a margin.
+a failed run (30 s) and a margin. The launcher budgets 95 seconds for the
+renewal, which covers its 90-second turn. The worst case is about 120 seconds
+(two 5-second qualification probes, the 90-second turn and about 6 seconds of
+process cleanup for each of the three children), 25 seconds more than that
+allowance. The launcher's 51-second margin absorbs this and keeps at least
+26 seconds of headroom, so the 660-second reserve and the 20-minute deadline
+need no change.
 The remaining time serves the following collection, which the deadline may
 cut short without affecting the reported outcome.
 

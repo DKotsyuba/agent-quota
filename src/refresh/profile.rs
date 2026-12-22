@@ -18,10 +18,36 @@ use std::{
 };
 use tokio::process::Command;
 
-/// Scope the renewal contract to the exact CLI version reviewed for this profile.
-const VERSION: &[u8] = b"2.1.322 (Claude Code)";
+/// Oldest reviewed Claude Code release. Any later release, including a new major
+/// version, qualifies through the exact version shape and the help probe.
+const MINIMUM_VERSION: (u32, u32, u32) = (2, 1, 322);
+/// Suffix of the official `claude --version` line.
+const VERSION_SUFFIX: &str = " (Claude Code)";
+/// Deadline for each qualification probe (`--version`, then `--help`).
 const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 const VERSION_BYTES: usize = 128;
+/// Help output ceiling. [`collector::run_helper`] drains stdout while the CLI runs,
+/// so help up to this ceiling qualifies regardless of the pipe's actual capacity
+/// (64 KiB by default, a few KiB once the user's pipe-buffer allowance is
+/// exhausted). Larger help is refused as soon as it crosses the ceiling.
+const HELP_BYTES: usize = 48 * 1024;
+/// Deepest indentation, in bytes, of a help line that can be an option entry.
+/// Wrapped description lines align under the description column, which lies past
+/// the longest option term (`--no-session-persistence` alone is 24 bytes).
+const MAX_ENTRY_INDENT: usize = 8;
+/// Option names used by [`cli_arguments`]; each must be listed by `claude --help`.
+pub(super) const REQUIRED_OPTIONS: [&str; 10] = [
+    "-p",
+    "--model",
+    "--tools",
+    "--strict-mcp-config",
+    "--mcp-config",
+    "--no-session-persistence",
+    "--disable-slash-commands",
+    "--setting-sources",
+    "--settings",
+    "--system-prompt",
+];
 const SETTINGS: &str = r#"{"disableAllHooks":true,"disableClaudeAiConnectors":true}"#;
 const EMPTY_MCP: &str = r#"{"mcpServers":{}}"#;
 const PROMPT: &str = "Reply with OK.";
@@ -82,7 +108,7 @@ impl Host {
         }
     }
 
-    /// Refuses managed input outside the pinned CLI's benign remote-settings subset.
+    /// Refuses managed input outside the reviewed CLI's benign remote-settings subset.
     fn check(&self, login: &ClaudeLogin, store: &Store) -> Result<(), &'static str> {
         if self.unsupported || !self.home.is_absolute() {
             return Err(CREDENTIAL_REFRESH_UNSUPPORTED_HOST);
@@ -101,7 +127,7 @@ impl Host {
         ] {
             require_absent(&self.managed.join(name))?;
         }
-        // Check both locations of Claude's cached remote settings. The pinned CLI
+        // Check both locations of Claude's cached remote settings. The reviewed CLI
         // handles policy-limits.json and its sidecars separately from managed settings.
         for path in [&login.directory, &self.home.join(".claude")] {
             self.check_remote_settings(path)?;
@@ -241,7 +267,7 @@ fn trusted_ancestry(path: &Path, root: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Stable device/inode of the canonical executable used for both CLI invocations.
+/// Stable device/inode of the canonical executable used for every CLI invocation.
 fn executable_identity(path: &Path) -> Result<(u64, u64), &'static str> {
     let meta = path
         .symlink_metadata()
@@ -252,8 +278,91 @@ fn executable_identity(path: &Path) -> Result<(u64, u64), &'static str> {
     Ok((meta.dev(), meta.ino()))
 }
 
-/// Command allowlist for both invocations. Clearing the whole environment drops collector
-/// grants, auth overrides, provider routing, proxies and loader injection variables.
+/// Accepts exactly `MAJOR.MINOR.PATCH (Claude Code)` for [`MINIMUM_VERSION`] or later.
+///
+/// Components are plain decimal `u32` values without signs or leading zeros. Later
+/// major versions qualify here; the help probe checks their options. Older
+/// releases, suffixes, extra lines and other text are refused.
+fn supported_version(output: &[u8]) -> bool {
+    let Some(number) = std::str::from_utf8(output.trim_ascii())
+        .ok()
+        .and_then(|line| line.strip_suffix(VERSION_SUFFIX))
+    else {
+        return false;
+    };
+    let mut parts = number.split('.').map(|part| {
+        let decimal = !part.is_empty()
+            && part.bytes().all(|byte| byte.is_ascii_digit())
+            && (part == "0" || !part.starts_with('0'));
+        if decimal {
+            part.parse::<u32>().ok()
+        } else {
+            None
+        }
+    });
+    let (Some(Some(major)), Some(Some(minor)), Some(Some(patch)), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    (major, minor, patch) >= MINIMUM_VERSION
+}
+
+/// Checks that the help text lists every name in [`REQUIRED_OPTIONS`] as an option.
+///
+/// Only option entries count: a line starting with `-` after at most
+/// [`MAX_ENTRY_INDENT`] bytes of indentation. See [`entry_names`] for the names an
+/// entry declares. Names are compared exactly, so prefixes, extensions and mentions
+/// in descriptions, including wrapped description lines, do not match.
+fn lists_required_options(output: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(output) else {
+        return false;
+    };
+    let listed: std::collections::BTreeSet<&str> = text
+        .lines()
+        .filter_map(|line| {
+            let entry = line.trim_start();
+            (line.len() - entry.len() <= MAX_ENTRY_INDENT && entry.starts_with('-'))
+                .then_some(entry)
+        })
+        .flat_map(entry_names)
+        .collect();
+    REQUIRED_OPTIONS.iter().all(|name| listed.contains(name))
+}
+
+/// Returns the option names declared at the start of one help entry.
+///
+/// The entry's first word is its initial declaration; a trailing comma continues
+/// the list with one more alias word, as in `-p, --print`. Each name must start
+/// with `-`. A word's names end at its first `=`, before any comma splitting, and
+/// that word always ends the list: the value (even one containing or ending in
+/// commas) declares nothing and no later word is read as another alias. Otherwise
+/// the list ends at the first word without a trailing comma or the first word that
+/// is not an option, so argument placeholders and descriptions, even ones with
+/// commas, declare nothing.
+fn entry_names(entry: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    for word in entry.split_ascii_whitespace() {
+        let (declared, continues) = match word.split_once('=') {
+            Some((declared, _)) => (declared, false),
+            None => word.strip_suffix(',').map_or((word, false), |w| (w, true)),
+        };
+        for name in declared.split(',') {
+            if !name.starts_with('-') {
+                return names;
+            }
+            names.push(name);
+        }
+        if !continues {
+            break;
+        }
+    }
+    names
+}
+
+/// Command allowlist for the probes and the print turn. Clearing the whole environment
+/// drops collector grants, auth overrides, provider routing, proxies and loader
+/// injection variables.
 fn command(binary: &Path, os_home: &Path, work: &Path, temp: &Path) -> Command {
     let mut command = Command::new(binary);
     command
@@ -281,15 +390,35 @@ pub(super) struct Cli<'a> {
 }
 
 impl Cli<'_> {
-    /// Checks the exact accepted version using a bounded probe with a synthetic home.
+    /// Checks CLI compatibility with two bounded probes that use a synthetic home.
+    ///
+    /// The official version line must name release 2.1.322 or later, and `--help` must
+    /// list every option used by the print turn. Either probe's output stays private.
+    /// An incompatible CLI or failed probe returns `credential_refresh_unsupported_host`,
+    /// and unconfirmed probe cleanup returns `credential_refresh_cleanup_unconfirmed`.
     pub(super) async fn qualify(&self) -> Result<(), &'static str> {
-        let mut command = command(&self.path, &self.temp, &self.temp, &self.temp);
-        command.arg("--version");
-        match collector::run_helper(command, VERSION_TIMEOUT, Some(VERSION_BYTES)).await {
-            Ok(bytes) if bytes.trim_ascii() == VERSION => Ok(()),
-            Err(HelperError::CleanupUnconfirmed) => Err(CREDENTIAL_REFRESH_CLEANUP_UNCONFIRMED),
-            _ => Err(CREDENTIAL_REFRESH_UNSUPPORTED_HOST),
+        if !supported_version(&self.probe("--version", VERSION_BYTES).await?) {
+            return Err(CREDENTIAL_REFRESH_UNSUPPORTED_HOST);
         }
+        if !lists_required_options(&self.probe("--help", HELP_BYTES).await?) {
+            return Err(CREDENTIAL_REFRESH_UNSUPPORTED_HOST);
+        }
+        Ok(())
+    }
+
+    /// Runs the CLI with one informational option in the isolated probe environment.
+    ///
+    /// Returns at most `limit` stdout bytes after a successful exit and confirmed
+    /// process-group cleanup within [`VERSION_TIMEOUT`].
+    async fn probe(&self, option: &str, limit: usize) -> Result<Vec<u8>, &'static str> {
+        let mut command = command(&self.path, &self.temp, &self.temp, &self.temp);
+        command.arg(option);
+        collector::run_helper(command, VERSION_TIMEOUT, Some(limit))
+            .await
+            .map_err(|error| match error {
+                HelperError::CleanupUnconfirmed => CREDENTIAL_REFRESH_CLEANUP_UNCONFIRMED,
+                HelperError::Failed => CREDENTIAL_REFRESH_UNSUPPORTED_HOST,
+            })
     }
 
     /// Rechecks the trusted store and qualified executable immediately before staging the turn.

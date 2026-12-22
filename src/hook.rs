@@ -1,5 +1,8 @@
 //! Private, bounded context delivery state for Claude Code and Codex sessions.
 
+/// Opt-in Bridge Pull v1 producer over stdio without hook ledger state.
+pub(crate) mod pull;
+
 use crate::{capacity::HookBlock, ipc::owner_uid};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -229,18 +232,21 @@ pub(crate) fn unavailable(
             entries.push((key, Delivery::Marker(DeliveryMarker::Unavailable)));
             true
         },
-        || {
-            let minutes = std::time::UNIX_EPOCH
-                .elapsed()
-                .unwrap_or_default()
-                .as_secs()
-                / 60;
-            emit(&format!(
-                "Quota unavailable since {:02}:{:02}Z",
-                minutes / 60 % 24,
-                minutes % 60
-            ))
-        },
+        || emit(&unavailable_notice()),
+    )
+}
+
+/// Formats the bounded single-line outage notice used by hook entry points.
+pub(crate) fn unavailable_notice() -> String {
+    let minutes = std::time::UNIX_EPOCH
+        .elapsed()
+        .unwrap_or_default()
+        .as_secs()
+        / 60;
+    format!(
+        "Quota unavailable since {:02}:{:02}Z",
+        minutes / 60 % 24,
+        minutes % 60
     )
 }
 

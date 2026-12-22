@@ -2,6 +2,40 @@
 
 ## Unreleased
 
+## 0.5.7
+
+### Added
+
+- Opt-in `agent-quota hook bridge-pull` answers one Bridge Pull v1
+  (`bridge.pull.v1`) `UserPromptSubmit` request over stdin/stdout for Agent
+  Bridge to deliver. It is stateless, uses isolated cookies, keeps change-only
+  and outage/recovery behavior, enforces the existing renderer cap and the
+  request's UTF-8 `max_bytes` budget, and never prints a native context envelope
+  or touches the legacy hook ledger. Legacy `hook context` hooks remain until
+  cutover; no rollout or automatic push notifications are added.
+
+## 0.5.6
+
+### Fixed
+
+- After a Claude usage HTTP 429, the Linux owner launcher skips scheduled
+  probes for that provider and account for about 15 minutes, then 30 minutes
+  on a repeat 429, up to 60 minutes. The five-minute timer and other accounts
+  keep their existing schedules.
+
+## 0.5.5
+
+### Fixed
+
+- Claude OAuth renewal no longer refuses Claude Code releases after 2.1.322.
+  Instead of an exact version pin, Quota accepts an official version line of at
+  least 2.1.322, including later major versions. Its bounded, isolated `--help`
+  probe must list each of the ten options used by the renewal turn as an option
+  entry under its exact name. Both probes run before the allowance is charged.
+  A refused CLI still reports `credential_refresh_unsupported_host` and starts no
+  turn. Older and malformed versions are refused, as are help texts with missing
+  or similar-looking options or options named only in descriptions.
+
 ## 0.5.4
 
 ### Fixed

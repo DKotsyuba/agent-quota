@@ -44,11 +44,12 @@ dependencies = [
 
 [[package]]
 name = "agent-quota"
-version = "0.5.4"
+version = "0.5.7"
 dependencies = [
  "agent-mcp-delivery",
  "agent-mcp-fs",
  "agent-mcp-presentation",
+ "bridge-protocol",
  "clap",
  "fs2",
  "libc",
@@ -150,6 +151,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
 dependencies = [
  "hybrid-array",
+]
+
+[[package]]
+name = "bridge-protocol"
+version = "0.10.3"
+source = "git+https://github.com/DKotsyuba/agent-bridge.git?rev=901460838842fd0daa569f0d5c1063454f8431b5#901460838842fd0daa569f0d5c1063454f8431b5"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -1475,7 +1486,7 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
 name = "xtask"
-version = "0.5.4"
+version = "0.5.7"
 dependencies = [
  "agent-mcp-delivery",
  "agent-mcp-xtask",

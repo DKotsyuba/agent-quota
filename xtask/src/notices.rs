@@ -37,6 +37,12 @@ const FALLBACKS: &[(&str, &str, &str, &str)] = &[(
 /// licence text is taken from the crate directory, or from the repository root when the crate
 /// ships none.
 const GIT_SOURCES: &[&str] = &["https://github.com/DKotsyuba/agent-mcp-libs"];
+/// Exact reviewed Bridge source: one canonical repository, full pinned revision, package and
+/// MIT license only; any near miss stays outside the policy.
+const BRIDGE_GIT_URL: &str = "https://github.com/DKotsyuba/agent-bridge.git";
+const BRIDGE_GIT_REV: &str = "901460838842fd0daa569f0d5c1063454f8431b5";
+const BRIDGE_PACKAGE: &str = "bridge-protocol";
+const BRIDGE_LICENSE: &str = "MIT";
 /// Marker Cargo writes at the root of an unpacked git checkout.
 const CHECKOUT_MARKER: &str = ".cargo-ok";
 /// Native code compiled into the binary that is not a Rust crate of its own.
@@ -57,6 +63,21 @@ struct Package {
     git: bool,
     /// `license-file` from the manifest, relative to `dir`.
     license_file: Option<String>,
+}
+
+/// Returns whether a locked package source is covered by the narrow reviewed policy: the
+/// family libs repository at any pinned `rev`, or the exact Bridge repository, revision
+/// hash, package and MIT license.
+fn reviewed_source(package: &Value, source: &str) -> bool {
+    if GIT_SOURCES
+        .iter()
+        .any(|url| source.starts_with(&format!("git+{url}?rev=")))
+    {
+        return true;
+    }
+    source == format!("git+{BRIDGE_GIT_URL}?rev={BRIDGE_GIT_REV}#{BRIDGE_GIT_REV}")
+        && package["name"].as_str() == Some(BRIDGE_PACKAGE)
+        && package["license"].as_str() == Some(BRIDGE_LICENSE)
 }
 
 /// Select registry packages reachable from the root through normal (non-dev, non-build)
@@ -100,10 +121,7 @@ fn reachable(metadata: &Value) -> Result<Vec<Package>> {
         match package["source"].as_str() {
             None => continue,
             Some(source) if source.starts_with("registry+") => {}
-            Some(source)
-                if GIT_SOURCES
-                    .iter()
-                    .any(|url| source.starts_with(&format!("git+{url}?rev="))) => {}
+            Some(source) if reviewed_source(package, source) => {}
             Some(_) => return Err("unsupported dependency source; review notices".into()),
         }
         let field = |key: &str| {
@@ -478,6 +496,78 @@ mod tests {
         assert_eq!(texts(&package).unwrap(), ["MIT text\n"]);
         fs::remove_file(dir.path().join("LICENSE")).unwrap();
         assert!(texts(&package).is_err());
+    }
+    #[test]
+    fn reviewed_sources_require_exact_bridge_or_family_repository() {
+        let bridge_source = format!("git+{BRIDGE_GIT_URL}?rev={BRIDGE_GIT_REV}#{BRIDGE_GIT_REV}");
+        let wrong_rev = "git+https://github.com/DKotsyuba/agent-bridge.git?rev=1111111111111111111111111111111111111111#1111111111111111111111111111111111111111";
+        let wrong_origin = format!(
+            "git+https://example.invalid/agent-bridge.git?rev={BRIDGE_GIT_REV}#{BRIDGE_GIT_REV}"
+        );
+        let hash_mismatch = format!(
+            "git+{BRIDGE_GIT_URL}?rev={BRIDGE_GIT_REV}#1111111111111111111111111111111111111111"
+        );
+        let family_source = "git+https://github.com/DKotsyuba/agent-mcp-libs?rev=1111111111111111111111111111111111111111#0000000000000000000000000000000000000000";
+        let bridge = |name: &str, license: &str| json!({"name": name, "license": license});
+        let cases: [(&str, Value, &str, bool); 9] = [
+            (
+                "exact Bridge",
+                bridge(BRIDGE_PACKAGE, BRIDGE_LICENSE),
+                &bridge_source,
+                true,
+            ),
+            (
+                "wrong origin",
+                bridge(BRIDGE_PACKAGE, BRIDGE_LICENSE),
+                &wrong_origin,
+                false,
+            ),
+            (
+                "wrong rev",
+                bridge(BRIDGE_PACKAGE, BRIDGE_LICENSE),
+                wrong_rev,
+                false,
+            ),
+            (
+                "rev hash mismatch",
+                bridge(BRIDGE_PACKAGE, BRIDGE_LICENSE),
+                &hash_mismatch,
+                false,
+            ),
+            (
+                "missing package",
+                json!({"license": BRIDGE_LICENSE}),
+                &bridge_source,
+                false,
+            ),
+            (
+                "wrong package",
+                bridge("bridge", BRIDGE_LICENSE),
+                &bridge_source,
+                false,
+            ),
+            (
+                "wrong license",
+                bridge(BRIDGE_PACKAGE, "Apache-2.0"),
+                &bridge_source,
+                false,
+            ),
+            (
+                "missing license",
+                json!({"name": BRIDGE_PACKAGE}),
+                &bridge_source,
+                false,
+            ),
+            (
+                "family source",
+                bridge("agent-mcp-delivery", "MIT"),
+                family_source,
+                true,
+            ),
+        ];
+        for (label, package, source, expected) in cases {
+            assert_eq!(reviewed_source(&package, source), expected, "{label}");
+        }
     }
     #[test]
     fn missing_text_fails_unless_exactly_reviewed() {

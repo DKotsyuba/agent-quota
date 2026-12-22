@@ -328,9 +328,32 @@ executing user:
   --system-prompt "Reply with OK." -- "Reply with OK."
 ```
 
-The supported profile is the official Claude Code **2.1.322** executable and an
-unmanaged Pro, Max or Team OAuth login on native Linux (Enterprise logins are refused). Quota probes the
-exact version with private bounded stdout and without the login environment.
+The supported profile is an official Claude Code executable, release
+**2.1.322** or later, and an unmanaged Pro, Max or Team OAuth login on native
+Linux (Enterprise logins are refused). Before the renewal turn, Quota runs two
+probes without the login environment. Each has a 5-second deadline,
+process-group cleanup and private bounded stdout:
+
+- `<binary> --version` must print exactly `MAJOR.MINOR.PATCH (Claude Code)`
+  with plain decimal components and at least 2.1.322; later major versions such
+  as 3.0.0 also qualify. Suffixes such as `-dev`, leading zeros and extra output
+  are refused.
+- `<binary> --help` must exit successfully with at most 48 KiB of UTF-8 text that
+  lists each option the turn uses: `-p`, `--model`, `--tools`,
+  `--strict-mcp-config`, `--mcp-config`, `--no-session-persistence`,
+  `--disable-slash-commands`, `--setting-sources`, `--settings` and
+  `--system-prompt`. Only option entries count: lines that start with an option
+  after at most eight characters of indentation. Names must match exactly. A
+  mention in a description, including a wrapped description line, or a similar
+  name such as `--model-name` does not count.
+
+Releases 2.1.322, 2.1.339 and 2.1.345 list all ten options. A later release,
+including a new major version, qualifies without a Quota update while it keeps
+these options. Quota reads the help output while the probe runs, so help up to
+the 48 KiB limit qualifies even when the operating system's pipe capacity is
+smaller. That capacity is normally 64 KiB on Linux but can shrink to a few KiB,
+for example 8 KiB, when the user's pipe-buffer allowance is exhausted. Help
+larger than 48 KiB is refused as soon as it crosses the limit.
 Managed settings take precedence over the hook flag, and a managed MCP file
 conflicts with strict MCP configuration. Quota checks for `managed-settings.json`,
 `managed-settings.d`, `managed-mcp.json` and `CLAUDE.md` under
@@ -350,7 +373,8 @@ the login owner or root as trusted writers. Other unprivileged UIDs have no
 write path through the checked directories or cache files.
 
 macOS and WSL return `credential_refresh_unsupported_host`,
-as do managed policy, unreadable policy paths, ineligible logins and an unrecognized CLI.
+as do managed policy, unreadable policy paths, ineligible logins and an unrecognized
+or incompatible CLI, including a failed or timed-out probe.
 Existing credential collection without renewal still supports the macOS Keychain.
 See [Claude Code managed settings](https://code.claude.com/docs/en/managed-settings),
 [server-managed settings](https://code.claude.com/docs/en/server-managed-settings),
@@ -363,7 +387,7 @@ explicit canonical `CLAUDE_CONFIG_DIR`, private `TMPDIR`, `LANG=C`, and fixed
 settings to suppress nonessential traffic and Claude.ai MCP. Collector
 `env_from` grants apply exclusively to the collector. The turn has null stdio,
 a 90-second deadline and process-group cleanup. `claude auth status` can exit
-before this CLI version finishes saving the rotated token. `--bare` skips the
+before Claude Code 2.1.322 finishes saving the rotated token. `--bare` skips the
 OAuth credentials used by this profile.
 
 Every directory component of the configured store path, from the filesystem root,
@@ -377,8 +401,10 @@ trailing 24 hours. Recent entries in a version-1 Quota-home ledger also count
 until they age out, regardless of the old path spelling. Inaccessible, malformed
 or non-private ledger state prevents a launch.
 
-Quota syncs a pending marker before the version probe, then charges the rolling
-allowance immediately before launching the print turn. It clears the marker
+Quota syncs a pending marker before the version and help probes, then charges
+the rolling allowance immediately before launching the print turn. A refused or
+failed probe charges nothing and starts no turn. Unconfirmed probe cleanup
+leaves the store fenced, as described below. It clears the marker
 after confirmed cleanup. If termination is uncertain, including after an interrupted collection,
 Quota reports `credential_refresh_cleanup_unconfirmed` and leaves the store
 fenced beyond the daily window. Recovery requires the credential owner to verify

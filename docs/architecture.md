@@ -19,8 +19,10 @@ preserves earlier observations and their original times. The supplied Codex,
 Claude, GLM and OpenCode Go collectors are external processes. Their source files under
 `scripts/collectors/` are embedded in the binary and may be exported explicitly.
 A Claude source may opt in to OAuth renewal: before a due collection of a token
-near expiry on native Linux, Quota checks the trusted store path, pinned CLI and unmanaged OAuth profile
-before starting one isolated print-mode turn. The remote-settings cache may contain
+near expiry on native Linux, Quota checks the trusted store path and unmanaged OAuth profile.
+It also checks CLI compatibility: an official Claude Code version of at least
+2.1.322, including later major versions, with `--help` listing every option the turn uses. Only then does it start
+one isolated print-mode turn. The bounded probes run before the allowance is charged. The remote-settings cache may contain
 an optional boolean `channelsEnabled` and must pass the policy file safety checks.
 Claude Code renews its own store.
 A directory-anchored lock and synced ledger cap attempts at six per store in a
@@ -30,6 +32,10 @@ Collectors normally execute as the service's OS user. An external probe and
 owner-only ingest path can be launched separately under the credential owner.
 An optional root-managed Linux launcher normally serializes those invocations;
 automatic continuation follows uncertain outcomes.
+The launcher backs off scheduled Claude usage probes after HTTP 429 using
+private cooldown state for each provider and account. The timer keeps its
+normal cadence and skips that probe until it is due again. See
+[Linux credential-owner collection](linux-owner-collection.md).
 Synthetic tests exercise the actual launcher with distinct UIDs in a
 network-isolated container. Qualification of the host PAM and systemd lifecycle
 is recorded per release in `family.toml` and the changelog (see
