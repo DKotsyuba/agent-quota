@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.5.7
+
 ### Added
 
 - Opt-in `agent-quota hook bridge-pull` answers one Bridge Pull v1
