@@ -1060,15 +1060,20 @@ stdout and exits.
 
 The request identifies the actor and event, the mode (`deliver` or `shadow`),
 time budget `deadline_ms`, UTF-8 byte budget `max_bytes` for total item text, and
-optional `last_delivered` (`cookie`, `same_context`). Quota answers only
+optional `last_delivered` (`cookie`, `same_context`). Quota answers
 `UserPromptSubmit` for a `root` actor matching `--host` and the canonical native
-address/session, and reads `native.session_id` and `native.hook_event_name` for
-that check; no other native field is retained or reflected. Replies are `ok`
+address/session, and `SessionStart` for the same actor when `native.source` is
+`compact`, `clear` or `resume`; it reads `native.session_id`,
+`native.hook_event_name`, and for `SessionStart` `native.source` for those
+checks, and no other native field is retained or reflected. A `SessionStart`
+with `startup`, a missing source or an unknown source answers `empty` with code
+`startup` without reading the service or changing the cookie. Replies are `ok`
 with one `quota.capacity` or `quota.unavailable` item, `empty`, or `unavailable`
-with a static diagnostic code. The only cookie values produced are `q:<64
-lowercase hex>` (full block digest) and `u` (outage); an absent cookie keeps
-Bridge's stored cookie. The producer is stateless and does not touch the legacy
-hook ledger. Legacy `hook context` hooks remain available until cutover; this
-exchange provides no direct native fallback, claims no rollout, and adds no
-automatic push notifications. See [agent-run integration](quota-integration.md#bridge-pull-producer-opt-in)
+with a static diagnostic code. Both events share the cookie rules. The only
+cookie values produced are `q:<64 lowercase hex>` (full block digest) and `u`
+(outage); an absent cookie keeps Bridge's stored cookie. The producer is
+stateless and does not touch the legacy hook ledger. Legacy `hook context` hooks
+remain available until cutover; this exchange provides no direct native
+fallback, claims no rollout, and adds no automatic push notifications. See
+[agent-run integration](quota-integration.md#bridge-pull-producer-opt-in)
 for the delivery boundary.

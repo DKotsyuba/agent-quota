@@ -137,14 +137,20 @@ ordered using the stored row identity.
 ## Bridge Pull producer (opt-in)
 
 `agent-quota hook bridge-pull` lets Agent Bridge request Quota context at a
-`UserPromptSubmit` event using Bridge Pull v1 (`bridge.pull.v1`). Bridge alone
-delivers context: Quota answers one request on stdin with one reply on stdout,
-and Bridge parses it, enforces the plan deadline and budget, stores isolated
-cookies per actor and producer, and prints any native context. Quota's producer
-is stateless, never prints an `additionalContext` envelope, and never reads or
-writes the legacy hook ledger; it answers `deliver` and `shadow` identically
-with no side effects. Opt-in is explicit in Bridge configuration, and this
-repository makes no rollout claim.
+`UserPromptSubmit` or `SessionStart` event using Bridge Pull v1
+(`bridge.pull.v1`). At `SessionStart` it answers only `compact`, `clear` and
+`resume`; `startup`, missing and unknown sources return `empty` with static code
+`startup` because the first prompt brings the block. Both events share the same
+cookie rules: after a `SessionStart` block the next prompt with an unchanged
+digest adds nothing, and an outage gives one notice then silence until recovery.
+Bridge alone delivers context: Quota answers one request on stdin with one reply
+on stdout, and Bridge parses it, enforces the plan deadline and budget, stores
+isolated cookies per actor and producer, and prints any native context. Quota's
+producer is stateless, never prints an `additionalContext` envelope, and never
+reads or writes the legacy hook ledger; it answers `deliver` and `shadow`
+identically with no side effects. Opt-in is explicit in Bridge configuration,
+which must project the native `session_id`, `hook_event_name` and `source`
+fields, and this repository makes no rollout claim.
 
 Legacy `hook context` hooks remain unchanged until cutover. There is no direct
 fallback from the new path: when Bridge is unavailable or rejects the producer

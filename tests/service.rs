@@ -950,6 +950,18 @@ fn pull_request(mode: &str, host: &str, session: &str) -> Value {
     })
 }
 
+/// Builds one synthetic `bridge.pull.v1` SessionStart request.
+fn session_start_request(mode: &str, host: &str, session: &str, source: Option<&str>) -> Value {
+    let mut request = pull_request(mode, host, session);
+    request["event"]["name"] = json!("SessionStart");
+    request["native"]["hook_event_name"] = json!("SessionStart");
+    if let Some(source) = source {
+        request["event"]["source"] = json!(source);
+        request["native"]["source"] = json!(source);
+    }
+    request
+}
+
 /// Runs the real `hook bridge-pull` CLI without asserting its exit status.
 async fn bridge_pull_raw(
     state_home: &Path,
@@ -1510,6 +1522,117 @@ async fn hook_bridge_pull_uses_cookies_without_legacy_ledger_state() {
         .unwrap();
 }
 
+/// Bridge Pull answers SessionStart refreshes with the shared prompt cookie rules.
+#[tokio::test]
+async fn hook_bridge_pull_answers_session_start_and_shares_cookie_rules() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = root.path().join("q.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut exchanges = Vec::new();
+    for _ in 0..6 {
+        exchanges.push(("pace_capacity", pace_capacity_reply("steady", 63.0)));
+    }
+    for _ in 0..4 {
+        exchanges.push(("pace_capacity", pace_capacity_reply("steady", 70.0)));
+    }
+    exchanges.push(("pace_capacity", pace_capacity_reply("steady", 63.0)));
+    let server = spawn_service(listener, exchanges);
+    let absent = root.path().join("absent.sock");
+    let mut delivered_start: Option<Value> = None;
+    for source in ["compact", "clear", "resume"] {
+        let request = session_start_request("deliver", "codex", "s1", Some(source));
+        let reply = bridge_pull(root.path(), "codex", &socket, &request).await;
+        assert!(
+            pull_item(&reply, "quota.capacity").contains("steady 5h 63%"),
+            "{source}: {reply}"
+        );
+        assert_quota_cookie(reply["cookie"].as_str().unwrap());
+        if let Some(delivered) = &delivered_start {
+            assert_eq!(reply["status"], delivered["status"], "{source}");
+            assert_eq!(reply["items"], delivered["items"], "{source}");
+            assert_eq!(reply["cookie"], delivered["cookie"], "{source}");
+        } else {
+            delivered_start = Some(reply);
+        }
+    }
+    let delivered_start = delivered_start.expect("first SessionStart reply");
+    let q63 = delivered_start["cookie"].as_str().unwrap().to_owned();
+    for (source, label) in [
+        (Some("startup"), "startup"),
+        (None, "missing"),
+        (Some("refresh"), "unknown"),
+    ] {
+        for mode in ["deliver", "shadow"] {
+            let mut request = session_start_request(mode, "codex", "s1", source);
+            request["last_delivered"] = json!({"cookie": q63, "same_context": true});
+            let reply = bridge_pull(root.path(), "codex", &absent, &request).await;
+            assert_pull_empty(&reply);
+            assert_eq!(reply["diag"]["code"], "startup", "{label} {mode}: {reply}");
+        }
+    }
+    let compact = session_start_request("deliver", "codex", "s2", Some("compact"));
+    let reply = bridge_pull(root.path(), "codex", &socket, &compact).await;
+    assert!(pull_item(&reply, "quota.capacity").contains("steady 5h 63%"));
+    let q_compact = reply["cookie"].as_str().unwrap().to_owned();
+    assert_eq!(q_compact, q63);
+    let mut prompt = pull_request("deliver", "codex", "s2");
+    prompt["last_delivered"] = json!({"cookie": q_compact, "same_context": true});
+    let unchanged = bridge_pull(root.path(), "codex", &socket, &prompt).await;
+    assert_pull_empty(&unchanged);
+    assert_eq!(unchanged["diag"]["code"], "unchanged", "{unchanged}");
+    let compact = session_start_request("deliver", "codex", "s3", Some("compact"));
+    let reply = bridge_pull(root.path(), "codex", &socket, &compact).await;
+    let q_compact = reply["cookie"].as_str().unwrap().to_owned();
+    let mut prompt = pull_request("deliver", "codex", "s3");
+    prompt["last_delivered"] = json!({"cookie": q_compact, "same_context": true});
+    let changed = bridge_pull(root.path(), "codex", &socket, &prompt).await;
+    assert!(pull_item(&changed, "quota.capacity").contains("steady 5h 70%"));
+    let q70 = changed["cookie"].as_str().unwrap().to_owned();
+    assert_ne!(q70, q_compact);
+    let mut repeated = pull_request("deliver", "codex", "s3");
+    repeated["last_delivered"] = json!({"cookie": q70, "same_context": true});
+    let repeated_reply = bridge_pull(root.path(), "codex", &socket, &repeated).await;
+    assert_pull_empty(&repeated_reply);
+    assert_eq!(repeated_reply["diag"]["code"], "unchanged");
+    let mut outage_start = session_start_request("deliver", "codex", "s3", Some("compact"));
+    outage_start["last_delivered"] = json!({"cookie": q70, "same_context": false});
+    let outage = bridge_pull(root.path(), "codex", &absent, &outage_start).await;
+    assert_pull_outage_text(pull_item(&outage, "quota.unavailable"));
+    assert_eq!(outage["cookie"], "u");
+    let mut quiet_prompt = pull_request("deliver", "codex", "s3");
+    quiet_prompt["last_delivered"] = json!({"cookie":"u","same_context":false});
+    let quiet = bridge_pull(root.path(), "codex", &absent, &quiet_prompt).await;
+    assert_pull_empty(&quiet);
+    assert_eq!(quiet["diag"]["code"], "outage_quiet", "{quiet}");
+    let mut quiet_start = session_start_request("deliver", "codex", "s3", Some("compact"));
+    quiet_start["last_delivered"] = json!({"cookie":"u","same_context":false});
+    let quiet_start = bridge_pull(root.path(), "codex", &absent, &quiet_start).await;
+    assert_pull_empty(&quiet_start);
+    assert_eq!(quiet_start["diag"]["code"], "outage_quiet", "{quiet_start}");
+    let mut recover_start = session_start_request("deliver", "codex", "s3", Some("clear"));
+    recover_start["last_delivered"] = json!({"cookie":"u","same_context":false});
+    let recovered = bridge_pull(root.path(), "codex", &socket, &recover_start).await;
+    assert!(pull_item(&recovered, "quota.capacity").contains("steady 5h 70%"));
+    assert_eq!(recovered["cookie"], q70.as_str());
+    let mut after_recovery = pull_request("deliver", "codex", "s3");
+    after_recovery["last_delivered"] = json!({"cookie": q70, "same_context": true});
+    let silent = bridge_pull(root.path(), "codex", &socket, &after_recovery).await;
+    assert_pull_empty(&silent);
+    assert_eq!(silent["diag"]["code"], "unchanged", "{silent}");
+    let shadow = session_start_request("shadow", "codex", "s4", Some("resume"));
+    let shadow_reply = bridge_pull(root.path(), "codex", &socket, &shadow).await;
+    assert_eq!(shadow_reply["status"], delivered_start["status"]);
+    assert_eq!(shadow_reply["items"], delivered_start["items"]);
+    assert_eq!(shadow_reply["cookie"], delivered_start["cookie"]);
+    assert!(!root.path().join("agent-quota").exists());
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
 /// Bridge Pull safely refuses mismatched boundaries, malformed cookies and
 /// other read failures without writing state or reflecting input secrets.
 #[tokio::test]
@@ -1529,8 +1652,8 @@ async fn hook_bridge_pull_refuses_invalid_boundaries_and_read_failures() {
         "not_root",
     );
     let mut wrong_event = base.clone();
-    wrong_event["event"]["name"] = json!("SessionStart");
-    wrong_event["native"]["hook_event_name"] = json!("SessionStart");
+    wrong_event["event"]["name"] = json!("PreToolUse");
+    wrong_event["native"]["hook_event_name"] = json!("PreToolUse");
     assert_pull_unavailable(
         &bridge_pull(root.path(), "codex", &absent, &wrong_event).await,
         "unsupported_event",
@@ -1555,6 +1678,29 @@ async fn hook_bridge_pull_refuses_invalid_boundaries_and_read_failures() {
     assert_pull_unavailable(
         &bridge_pull(root.path(), "codex", &absent, &missing_session).await,
         "session_mismatch",
+    );
+    let start = session_start_request("deliver", "codex", "s1", Some("compact"));
+    let mut child_start = start.clone();
+    child_start["actor"]["role"] = json!("child");
+    assert_pull_unavailable(
+        &bridge_pull(root.path(), "codex", &absent, &child_start).await,
+        "not_root",
+    );
+    assert_pull_unavailable(
+        &bridge_pull(root.path(), "claude", &absent, &start).await,
+        "harness_mismatch",
+    );
+    let mut wrong_start_session = start.clone();
+    wrong_start_session["native"]["session_id"] = json!("other");
+    assert_pull_unavailable(
+        &bridge_pull(root.path(), "codex", &absent, &wrong_start_session).await,
+        "session_mismatch",
+    );
+    let mut wrong_start_event = start.clone();
+    wrong_start_event["native"]["hook_event_name"] = json!("UserPromptSubmit");
+    assert_pull_unavailable(
+        &bridge_pull(root.path(), "codex", &absent, &wrong_start_event).await,
+        "event_mismatch",
     );
     for cookie in [
         "x".to_owned(),
@@ -1626,6 +1772,8 @@ async fn hook_bridge_pull_enforces_byte_budget_and_deadline() {
             ("pace_capacity", pace_capacity_reply("steady", 63.0)),
             ("pace_capacity", pace_capacity_reply("steady", 63.0)),
             ("pace_capacity", pace_capacity_reply("steady", 70.0)),
+            ("pace_capacity", pace_capacity_reply("steady", 63.0)),
+            ("pace_capacity", pace_capacity_reply("steady", 70.0)),
         ],
     );
     let first_request = pull_request("deliver", "codex", "s1");
@@ -1650,6 +1798,16 @@ async fn hook_bridge_pull_enforces_byte_budget_and_deadline() {
     overflow_request["last_delivered"] = json!({"cookie": q63, "same_context": true});
     let overflow = bridge_pull(root.path(), "codex", &socket, &overflow_request).await;
     assert_pull_unavailable(&overflow, "budget_exceeded");
+    let mut start_exact = session_start_request("deliver", "codex", "s1", Some("compact"));
+    start_exact["max_bytes"] = json!(exact_bytes);
+    let start_exact = bridge_pull(root.path(), "codex", &socket, &start_exact).await;
+    assert_eq!(pull_item(&start_exact, "quota.capacity"), full_text);
+    assert_eq!(start_exact["cookie"], q63.as_str());
+    let mut start_overflow = session_start_request("deliver", "codex", "s1", Some("compact"));
+    start_overflow["max_bytes"] = json!(exact_bytes - 1);
+    start_overflow["last_delivered"] = json!({"cookie": q63, "same_context": true});
+    let start_overflow = bridge_pull(root.path(), "codex", &socket, &start_overflow).await;
+    assert_pull_unavailable(&start_overflow, "budget_exceeded");
     let absent = root.path().join("absent.sock");
     let mut notice_overflow = pull_request("deliver", "codex", "s1");
     notice_overflow["max_bytes"] = json!(10);

@@ -1,4 +1,4 @@
-//! Opt-in Bridge Pull v1 producer that answers one `UserPromptSubmit` request.
+//! Opt-in Bridge Pull v1 producer that answers one prompt or session-start request.
 //!
 //! Delivery state lives in the caller's last-delivered cookie; this module never
 //! reads or writes the legacy hook ledger and performs the same work in both
@@ -20,6 +20,7 @@ use std::{
 const ITEM_CAPACITY: &str = "quota.capacity";
 const ITEM_UNAVAILABLE: &str = "quota.unavailable";
 const COOKIE_UNAVAILABLE: &str = "u";
+const SESSION_START_EMPTY: &str = "startup";
 
 /// Last delivery state decoded from the caller's cookie.
 enum Previous {
@@ -52,9 +53,12 @@ fn harness(host: Host) -> &'static str {
     }
 }
 
-/// Refuses requests outside the root `UserPromptSubmit` contract for one host.
+/// Refuses requests outside the root prompt/session-start contract for one host.
 fn refusal(host: Host, request: &PullRequestV1) -> Option<&'static str> {
-    if request.event.name != "UserPromptSubmit" {
+    if !matches!(
+        request.event.name.as_str(),
+        "UserPromptSubmit" | "SessionStart"
+    ) {
         return Some("unsupported_event");
     }
     if request.actor.role != "root" {
@@ -86,6 +90,21 @@ fn refusal(host: Host, request: &PullRequestV1) -> Option<&'static str> {
         return Some("event_mismatch");
     }
     None
+}
+
+/// Returns the static empty reason for session starts that leave the block to the prompt.
+fn ignored_session_start(request: &PullRequestV1) -> Option<&'static str> {
+    if request.event.name != "SessionStart" {
+        return None;
+    }
+    match request
+        .native
+        .get("source")
+        .and_then(|value| value.as_str())
+    {
+        Some("compact" | "clear" | "resume") => None,
+        _ => Some(SESSION_START_EMPTY),
+    }
 }
 
 /// Decodes only the producer's own `u` or full-digest `q:` cookie forms.
@@ -197,6 +216,9 @@ fn answer(
     let Some(prior) = prior_cookie(request) else {
         return PullAnswer::unavailable("invalid_cookie");
     };
+    if let Some(code) = ignored_session_start(request) {
+        return PullAnswer::empty(code).with_cookie(PullCookieUpdate::Keep);
+    }
     let max_bytes = usize::try_from(request.max_bytes).unwrap_or(usize::MAX);
     let render_limit = crate::capacity::HOOK_DEFAULT_CHARS.min(max_bytes);
     let budget = Duration::from_millis(u64::from(request.deadline_ms));
