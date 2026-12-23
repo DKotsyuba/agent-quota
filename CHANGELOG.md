@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.5.8
+
 ### Added
 
 - `agent-quota hook bridge-pull` also answers `SessionStart` for a root actor
