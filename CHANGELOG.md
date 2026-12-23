@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.5.9
+
 ### Removed
 
 - `agent-quota hook context` no longer prints a capacity block into a chat or
