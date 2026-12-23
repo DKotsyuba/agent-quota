@@ -49,7 +49,7 @@ diagnostic yields the generic `probe failed`.
 
 The same allowlisted code is also reported to the service as the service user
 (`agent-quota ingest-failure`, one short best-effort call that does not change the
-failure or the exit status), so `service-status`, the snapshots and the hook show
+failure or the exit status), so `service-status`, the snapshots and `hook bridge-pull` show
 for example `LOGGED OUT since 07:46` instead of silently aging data (see
 [probe failures](api.md#probe-failures)). A service without this method simply
 refuses the call. Install the matching launcher and binary together.
@@ -253,7 +253,7 @@ For an installed system unit, arrange an administrator maintenance window.
    installed service user and client group. Keep the socket directory under
    a root-owned, non-writable parent. Remove old privileged rules below the
    state or socket directory. Preserve the socket path and allowlists where
-   possible. If a path changes, update client, hook and owner launcher settings.
+   possible. If a path changes, update client, Bridge producer and owner launcher settings.
 4. Apply the reviewed tmpfiles rule with
    `systemd-tmpfiles --create /etc/tmpfiles.d/agent-quota.conf`, then run
    `systemctl daemon-reload` and start the service. Check the effective unit,

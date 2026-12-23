@@ -138,7 +138,7 @@ carries `"observe_only": true` in the `accounts` of `snapshot` and
 `pace_snapshot`. The field is omitted for every other account. Such an account is
 collected and published for the owner's dashboard only: it is absent from
 `capacity`, `pace_capacity` and the `capacity` projection of `pace_snapshot`,
-never reaches the UserPromptSubmit hook, is not a priority target
+never reaches the `hook bridge-pull` context, is not a priority target
 (`priority_set` answers `unknown_provider` for a provider offered only by
 observe-only sources, and `priority_list` omits it), and its
 [owner reserve](#bindings-reserve-and-order) is never applied. A model named only
@@ -236,7 +236,7 @@ known, and the whole object is omitted when nothing is known:
 Identity is never a secret and never a UUID: tokens, keys, provider account or
 organization ids and every other login field stay out of the contract. Texts are
 trimmed, printable UTF-8. It is informational: no ranking reads it, and
-`capacity`, `pace_capacity`, the hook and the MCP tools never carry it (the one
+`capacity`, `pace_capacity`, `hook bridge-pull` and the MCP tools never carry it (the one
 exception is the owner-set `title`, published as `account_title` only while that
 account's [probe fails](#probe-failures)). A consumer
 should show `title`, else `plan` and `email`, and treat every field as optional.
@@ -292,7 +292,7 @@ responses), and `claude_usage_response_invalid` (the usage parser rejected the r
 Treat unknown codes as a generic failure. No
 secret, file content or free-form diagnostic is ever stored or published. Only
 configured sources are listed. `login_hint` and `account_title` are the owner's text
-from the configuration (`login_hint`, `title`); the hook shows them so an agent can tell
+from the configuration (`login_hint`, `title`); `hook bridge-pull` shows them so an agent can tell
 its owner which login to renew.
 
 The report is an owner-only `ingest` request whose `observation` is
@@ -468,8 +468,8 @@ longest steady window binds and its state, reason and score apply, so a steady
 month holds a burning week, which the binding reports as
 `suppressed_burn_window`. Priority always comes from the larger window: a
 window shorter than 7 days never supplies burn, so a full 5h window is steady
-and the week decides a binding that has no monthly window, for the hook line
-and for the reset that an `until_reset` priority rule captures alike. A window
+and the week decides a binding that has no monthly window, for the hook context
+line and for the reset that an `until_reset` priority rule captures alike. A window
 with an unknown period counts as the longest. Otherwise the highest burn score
 binds, or steady. Ties use the earliest reset, then the exact window key. The
 binding rule reads the hysteresis anchors and never writes them. An
@@ -703,13 +703,13 @@ changed or deleted.
 
 **Effect.** Every pace read evaluates the stored rules at its own
 `evaluated_at` under the same store lock as the quota rows. A committed write
-therefore changes the next `pace_capacity` and `pace_snapshot`, the
-`UserPromptSubmit` hook and Agent Run's guide without waiting for a collection
-or for a restart. The hook digest includes `priority_revision` and each model's
-`priority_expires_at`, so a change or an expiry re-emits the block. The hook
-shows a factor as `1.967 ×3 owner` after the effective score and an exclusion
-as `excluded by owner` in place of the score. Pace schema 1 and policy 1 are
-unchanged; the fields were already part of version 1.
+therefore changes the next `pace_capacity` and `pace_snapshot`, `hook bridge-pull`
+and Agent Run's guide without waiting for a collection or for a restart. The
+hook digest includes `priority_revision` and each model's
+`priority_expires_at`, so a change or an expiry re-emits the block.
+`hook bridge-pull` shows a factor as `1.967 ×3 owner` after the effective score
+and an exclusion as `excluded by owner` in place of the score. Pace schema 1
+and policy 1 are unchanged; the fields were already part of version 1.
 
 The priority methods are not exposed as MCP tools. The CLI prints results as JSON:
 
@@ -845,7 +845,7 @@ as `plan`, observe-only accounts included:
 ```
 
 Read `plan` as null when it is absent (no plan is set). `capacity`,
-`pace_capacity` and the hook never carry it. Pace schema 1 and policy 1 are
+`pace_capacity` and `hook bridge-pull` never carry it. Pace schema 1 and policy 1 are
 unchanged.
 
 The plan methods are not exposed as MCP tools. The CLI prints results as JSON
@@ -1072,8 +1072,10 @@ with one `quota.capacity` or `quota.unavailable` item, `empty`, or `unavailable`
 with a static diagnostic code. Both events share the cookie rules. The only
 cookie values produced are `q:<64 lowercase hex>` (full block digest) and `u`
 (outage); an absent cookie keeps Bridge's stored cookie. The producer is
-stateless and does not touch the legacy hook ledger. Legacy `hook context` hooks
-remain available until cutover; this exchange provides no direct native
-fallback, claims no rollout, and adds no automatic push notifications. See
+stateless and keeps no file state. The former direct `hook context` command is
+retired: it accepts the old options, prints `{}`, and exits `0` without reading
+or writing anything, and existing ledger files are left untouched. This
+exchange provides no direct native fallback, claims no rollout, and adds no
+automatic push notifications. See
 [agent-run integration](quota-integration.md#bridge-pull-producer-opt-in)
 for the delivery boundary.

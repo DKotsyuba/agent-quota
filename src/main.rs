@@ -98,7 +98,7 @@ enum Commands {
         #[arg(long)]
         pace: bool,
     },
-    /// Host hook surface: context injection for `UserPromptSubmit`.
+    /// Host hook surface: Agent Bridge Pull producer.
     Hook {
         #[command(subcommand)]
         command: HookCommand,
@@ -246,24 +246,25 @@ enum Commands {
 /// Host hook subcommands.
 #[derive(Subcommand)]
 enum HookCommand {
-    /// Print the provider capacity order by quota pace for a `UserPromptSubmit` hook.
+    /// Retired direct context hook; accepts the old arguments and prints `{}`.
     ///
-    /// Reads `pace_capacity` once (falling back to a labeled legacy order for an
-    /// older service) and emits a context update only when it changes for the
-    /// calling session. SessionStart can invalidate the last update.
+    /// Kept only so hook files installed before an upgrade do not break a
+    /// prompt. It reads nothing, writes nothing, and exits successfully.
     Context {
-        /// Host harness; both consume the same `additionalContext` envelope.
+        /// Old host harness option, retained for compatibility.
         #[arg(long, default_value = "claude")]
         host: Host,
+        /// Old service socket option, retained for compatibility.
         #[arg(long)]
         socket: Option<PathBuf>,
+        /// Old expected service-owner UID option, retained for compatibility.
         #[arg(long)]
         server_uid: Option<u32>,
-        /// Character budget for the block; capped at 2500.
+        /// Old character budget option, retained for compatibility.
         #[arg(long, default_value_t = capacity::HOOK_DEFAULT_CHARS)]
         max_chars: usize,
     },
-    /// Answer one Bridge Pull v1 `UserPromptSubmit` request without hook state.
+    /// Answer one Bridge Pull v1 `UserPromptSubmit` or `SessionStart` request.
     ///
     /// Reads one request from stdin and writes one reply to stdout; the caller's
     /// last-delivered cookie carries change suppression and outage tracking.
@@ -406,7 +407,7 @@ enum PlanCommand {
     },
 }
 
-/// Host harness selection for `hook context`.
+/// Host harness selection for `hook bridge-pull`.
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
 enum Host {
     /// Claude Code.
@@ -414,9 +415,6 @@ enum Host {
     /// Codex.
     Codex,
 }
-
-/// Overall input and service-read deadline; a slow service yields no context.
-const HOOK_READ_DEADLINE: std::time::Duration = std::time::Duration::from_millis(750);
 
 #[derive(Subcommand)]
 enum ContractCommand {
@@ -834,7 +832,7 @@ async fn read_service(
     }
 }
 
-/// Outcome of one read-only quota fetch shared by hook entry points.
+/// Outcome of one read-only quota fetch used by the Bridge Pull producer.
 pub(crate) enum HookFetch {
     /// Reachable service produced a rendered block, or none within the budget.
     Rendered(Option<capacity::HookBlock>),
@@ -886,89 +884,6 @@ pub(crate) async fn fetch_hook_block(
         }
         _ => HookFetch::Outage,
     }
-}
-
-/// Handles host lifecycle input and performs deadline-bounded pace capacity reads.
-///
-/// A service without `pace_capacity` gets one more read of the legacy order,
-/// labeled as such. An unusable pace result yields a bounded unavailable notice.
-async fn hook_context(
-    host: Host,
-    socket: Option<PathBuf>,
-    server_uid: Option<u32>,
-    max_chars: usize,
-) {
-    let deadline = tokio::time::Instant::now() + HOOK_READ_DEADLINE;
-    let input = {
-        use std::io::IsTerminal;
-        let stdin = std::io::stdin();
-        if stdin.is_terminal() {
-            Vec::new()
-        } else {
-            read_bounded(
-                &mut stdin.lock(),
-                1024 * 1024,
-                std::time::Duration::from_millis(75),
-            )
-            .unwrap_or_default()
-        }
-    };
-    let host = match host {
-        Host::Claude => "claude",
-        Host::Codex => "codex",
-    };
-    let key = match hook::event(host, &input) {
-        hook::Event::Prompt(key) => key,
-        hook::Event::Invalidate(key) => {
-            if let Some(base) = hook::state_home() {
-                let _ = hook::invalidate(&base, key);
-            }
-            return;
-        }
-        hook::Event::Ignore => return,
-    };
-    let scoped = key.zip(hook::state_home());
-    let unavailable = || {
-        if let Some((key, base)) = &scoped {
-            let _ = hook::unavailable(base, *key, print_context);
-        }
-    };
-    let block = match fetch_hook_block(socket, server_uid, max_chars, deadline).await {
-        HookFetch::Rendered(block) => block,
-        HookFetch::Outage => {
-            unavailable();
-            return;
-        }
-        HookFetch::Other => return,
-    };
-    if let Some(block) = block
-        && tokio::time::Instant::now() < deadline
-    {
-        if let Some((key, base)) = scoped {
-            let _ = hook::inject(&base, key, block, |text| {
-                if tokio::time::Instant::now() >= deadline {
-                    return Err(std::io::ErrorKind::TimedOut.into());
-                }
-                print_context(text)
-            });
-        } else if key.is_none() {
-            let _ = print_context(&block.text);
-        }
-    }
-}
-
-/// Prints one `UserPromptSubmit` context envelope accepted by Claude Code and Codex.
-/// Write failures are ignored so the hook always exits quietly.
-#[allow(
-    clippy::print_stdout,
-    reason = "Explicit hook branch, never MCP output"
-)]
-fn print_context(text: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    let envelope = serde_json::json!({
-        "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": text}
-    });
-    writeln!(std::io::stdout().lock(), "{envelope}")
 }
 
 /// Reads a bounded worker envelope from stdin and submits it once to the owner-only endpoint.
@@ -1629,8 +1544,12 @@ async fn main() -> ExitCode {
                     max_chars,
                 },
         } => {
-            // Every hook outcome exits successfully without diagnostics.
-            hook_context(host, socket, server_uid, max_chars).await;
+            let _ = (host, socket, server_uid, max_chars);
+            // Retired compatibility stub: old installed hook files still call
+            // this. Print an empty JSON object without reading stdin, the
+            // service, or any state, and without touching any file.
+            use std::io::Write;
+            let _ = std::io::stdout().lock().write_all(b"{}");
             ExitCode::SUCCESS
         }
         Commands::Hook {

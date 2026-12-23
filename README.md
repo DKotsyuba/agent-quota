@@ -38,14 +38,14 @@ a short prompt note in Claude Code or Codex, through read-only MCP tools, or in 
 dashboards—so agents spend the spare GLM quota first and leave your Claude headroom untouched.
 
 Agent Quota focuses strictly on tracking limits and advising on capacity. It pairs with Agent Run
-for launches, works with Claude Code and Codex via hooks and [the agent skill](skills/agent-quota/SKILL.md), and feeds local dashboards.
+for launches, delivers prompt context to Claude Code and Codex through Agent Bridge Pull, and feeds local dashboards.
 
 ## Documentation
 
 - [Documentation index](docs/index.md) — full map of guides, contracts, and runbooks
 - [Setup, platform support, and delivery](docs/setup-and-delivery.md) — service setup, Linux/macOS support, packaging, and recovery
 - [Configuration](docs/configuration.md) — accounts, credential references, reserves, and renewal options
-- [CLI, MCP tools, and host hooks](docs/cli-and-hooks.md) — commands, MCP tools, and Claude Code / Codex hooks
+- [CLI, MCP tools, and host hooks](docs/cli-and-hooks.md) — commands, MCP tools, and the Agent Bridge Pull producer
 - [Local API](docs/api.md) — local Unix socket contract, pace reads, owner controls, and credit redemption
 - [Architecture](docs/architecture.md) and [Agent Run integration](docs/quota-integration.md) — internals and product boundary
 - [Linux credential-owner collection](docs/linux-owner-collection.md) — optional multi-user systemd setup

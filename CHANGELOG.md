@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Removed
+
+- `agent-quota hook context` no longer prints a capacity block into a chat or
+  maintains its private session ledger under
+  `${XDG_STATE_HOME:-$HOME/.local/state}/agent-quota/hook`. Agent Bridge delivers
+  prompt context only through `agent-quota hook bridge-pull`; there is no direct
+  fallback. Existing ledger files on disk are left untouched.
+
+### Changed
+
+- `agent-quota hook context` remains as a retired compatibility command for hook
+  files installed before an upgrade. It accepts the old `--host`, `--socket`,
+  `--server-uid` and `--max-chars` options, prints exactly `{}`, exits `0`, and
+  reads or writes nothing.
+
 ## 0.5.8
 
 ### Added

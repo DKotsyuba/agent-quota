@@ -26,7 +26,7 @@ timeout_seconds = 30
 # account = "account-opencode-go"
 # provider = "opencode-go"
 # title = "OpenCode Go"       # optional display name shown by dashboards
-# login_hint = "run /login"   # optional: what the hook says when this login has ended
+# login_hint = "run /login"   # optional: what hook bridge-pull says when this login has ended
 # auth_family = "anthropic"   # as in the Agent Run provider
 # credential = "file:/ABSOLUTE/PATH/TO/opencode-go.key"
 # models = [{ id = "replace-with-configured-model" }]
@@ -75,7 +75,7 @@ timeout_seconds = 30
 
 # The owner's personal Claude Code subscription, collected as OS user agent-claude by the
 # owner-collect launcher. Collected and shown in the dashboard (observe_only = true),
-# but never offered to agents: no capacity, hook or priority target, no owner reserve.
+# but never offered to agents: no capacity, hook context or priority target, no owner reserve.
 # OPERATOR: replace every placeholder path and the credential reference.
 # [[sources]]
 # account = "owner-claude-personal"
