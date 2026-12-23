@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added
+
+- `agent-quota hook bridge-pull` also answers `SessionStart` for a root actor
+  when native `source` is `compact`, `clear` or `resume`, using the same
+  change-only cookie and outage/recovery rules as `UserPromptSubmit`.
+  `startup`, missing and unknown sources return `empty` (`startup`) without a
+  service read. The producer remains stateless and accepts no new dependency.
+
 ## 0.5.7
 
 ### Added
