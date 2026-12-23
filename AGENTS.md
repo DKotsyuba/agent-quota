@@ -54,7 +54,7 @@ cargo nextest run --frozen -p agent-quota --all-features -E 'test(/^protocol::/)
 
 - `cargo xtask check` — full non-mutating gate (requires `cargo-nextest`; set `XTASK_TEST_TMPFS=0` to keep test temporaries off tmpfs). Runs `standard check`, `notices --check`, `cargo fmt --all --check`, `clippy -D warnings`, `nextest`, `rustdoc -D warnings`, and `contract check`.
 - `cargo xtask test protocol` / `presentation` / `delivery` — focused regression suites.
-- `cargo xtask standard check` — structural Rust family invariant checks (also verifies `AGENTS.md`, `SECURITY.md`, `CHANGELOG.md`, `LICENSE`, `THIRD_PARTY_NOTICES`, `schemas/tools.json`, `docs/MCP_RESPONSE_STANDARD.md`, and `tests/it/main.rs` coverage).
+- `cargo xtask standard check` — structural Rust family invariant checks (also verifies `AGENTS.md`, `SECURITY.md`, `CHANGELOG.md`, `LICENSE`, `THIRD_PARTY_NOTICES`, `schemas/tools.json`, `docs/MCP_RESPONSE_STANDARD.md`, and `tests/it/main.rs` coverage). It also runs `xtask/check-bridge-only.sh`, which refuses tracked code that writes text into an agent session without Agent Bridge; reviewed exceptions live in `bridge-only.allow`.
 - `cargo xtask notices` / `cargo xtask notices --check` — regenerate or verify `THIRD_PARTY_NOTICES` from the locked dependency set.
 - `cargo xtask add-tool NAME --effect read|write|external-write --response entity|page|ack [--idempotent]` — add a typed, release-blocking tool skeleton and fixture.
 - `cargo xtask contract check` / `cargo xtask contract update` — check or explicitly update the exported `schemas/tools.json` discovery snapshot.
