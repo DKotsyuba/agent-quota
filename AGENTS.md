@@ -6,18 +6,18 @@
 
 ### Crates and dependencies
 
-- **Root crate `agent-quota`** (`Cargo.toml`, binary-only, `autotests = false`, `publish = false`): resident quota daemon, local Unix socket API v1, SQLite persistence, CLI, host prompt hook, stdio MCP frontend (`rmcp`), and single-binary delivery commands.
+- **Root crate `agent-quota`** (`Cargo.toml`, binary-only, `autotests = false`, `publish = false`): resident quota daemon, local Unix socket API v1, SQLite persistence, CLI, Agent Bridge Pull producer, stdio MCP frontend (`rmcp`), and single-binary delivery commands.
 - **`xtask/`** (`xtask/Cargo.toml`): Rust-only repository automation (`check`, `standard check`, `contract check|update`, `add-tool`, `notices [--check]`, `test <suite>`, `package [verify]`, `release prepare|publish|wait`, `template diff|upgrade`).
 - **Pinned shared crates** (`DKotsyuba/agent-mcp-libs`, pinned by commit `rev`, never tag): `agent-mcp-delivery`, `agent-mcp-presentation`, `agent-mcp-xtask`, `agent-mcp-fs`.
 
 ### Source entry points (`src/`)
 
-- `src/main.rs` — CLI (`clap`), `CURRENT_STATE_SCHEMA` (must stay in lockstep with store layout; read by `xtask`), stdio MCP server (`Handler` + 30 s service version-skew check), `hook context`, `doctor`, `contract`, `self-install`, `releases use`.
+- `src/main.rs` — CLI (`clap`), `CURRENT_STATE_SCHEMA` (must stay in lockstep with store layout; read by `xtask`), stdio MCP server (`Handler` + 30 s service version-skew check), `hook bridge-pull`, retired `hook context` stub, `doctor`, `contract`, `self-install`, `releases use`.
 - `src/tools/mod.rs` — authoritative Rust MCP tool registry (`get_status`, `get_quota`, `get_capacity`), embedded MiniJinja templates, readiness list, and `xtask` insertion markers. `schemas/tools.json` is an exported snapshot, not a second source.
 - `src/service.rs`, `src/ipc.rs` — resident polling engine, Unix socket peer-UID authentication, and protocol v1 request/response dispatch.
 - `src/store.rs`, `src/store/{priority,failure,redeem,plan}.rs` — SQLite schema and transactions for observations, sparse current-cycle history, exhaustion latches, credits, hysteresis anchors, owner priority, plan prices, probe failures, and redemptions.
 - `src/config.rs`, `src/credentials.rs`, `src/collector.rs`, `src/delegated.rs`, `src/backoff.rs`, `src/process.rs` — strict TOML parsing, read-only credential store resolution, collector execution, external `probe`/`ingest`, failure backoff, and process-identity checks.
-- `src/forecast.rs`, `src/advice.rs`, `src/capacity.rs`, `src/pace.rs`, `src/pace_view.rs`, `src/display.rs`, `src/hook.rs`, `src/response.rs` — cycle/recent burn rates, legacy capacity ranking, pace policy v1, hook digest/ledger/formatting, and bounded MiniJinja rendering.
+- `src/forecast.rs`, `src/advice.rs`, `src/capacity.rs`, `src/pace.rs`, `src/pace_view.rs`, `src/display.rs`, `src/hook.rs`, `src/response.rs` — cycle/recent burn rates, legacy capacity ranking, pace policy v1, hook digest/formatting and Bridge Pull producer, and bounded MiniJinja rendering.
 - `src/priority.rs`, `src/plan.rs`, `src/redeem.rs`, `src/refresh.rs`, `src/refresh/{profile,ledger}.rs` — owner priority rules, subscription plan prices, reset-credit redemption, and opt-in native-Linux Claude OAuth renewal.
 - `src/assets.rs` — compile-time embedding, export, and verification of `scripts/collectors/` and `scripts/systemd/`.
 

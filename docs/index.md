@@ -6,7 +6,7 @@ This index maps the documentation for Agent Quota (release `0.5.4`). Start with 
 
 - [Setup, platform support, and delivery](setup-and-delivery.md) — Linux vs. macOS qualification and limits, installing release `0.5.4`, exporting/verifying embedded assets, local packaging, CI/release workflow, third-party notices, `.family/` and `family.toml`, and existing-installation recovery.
 - [Configuration](configuration.md) — TOML source declarations, credential references, capacity ranking weights, `observe_only` accounts, `owner_reserve`, account `title` and `login_hint`, `[priority] writer_uids`, `[sources.redeem]`, OpenCode Go, and opt-in Linux Claude OAuth renewal.
-- [CLI, MCP tools, and host hooks](cli-and-hooks.md) — full CLI subcommand reference with examples, stdio MCP tools (`get_status`, `get_capacity`, `get_quota`), version-skew behavior, and Claude Code / Codex `UserPromptSubmit` + `SessionStart` hook configuration.
+- [CLI, MCP tools, and host hooks](cli-and-hooks.md) — full CLI subcommand reference with examples, stdio MCP tools (`get_status`, `get_capacity`, `get_quota`), version-skew behavior, and the Agent Bridge Pull v1 producer for `UserPromptSubmit` + `SessionStart` events.
 - [Linux credential-owner collection](linux-owner-collection.md) — optional root-managed two-UID systemd timers, reset-credit redemption units, and resident service startup migration runbook.
 
 ## Architecture and contracts

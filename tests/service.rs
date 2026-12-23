@@ -282,22 +282,14 @@ source = "fixture-source"
     assert_eq!(cli["providers"][0]["provider"], "codex");
     assert_eq!(cli["providers"][0]["models"][0]["status"], "available");
     assert!(!String::from_utf8_lossy(&output.stdout).contains("\"fixture\""));
-    let hook = Command::new(binary())
-        .args(["hook", "context", "--host", "codex", "--socket"])
-        .arg(&socket)
-        .stdin(Stdio::null())
-        .output()
-        .await
-        .unwrap();
-    assert!(hook.status.success());
-    let envelope: Value = serde_json::from_slice(&hook.stdout).unwrap();
-    assert_eq!(
-        envelope["hookSpecificOutput"]["hookEventName"],
-        "UserPromptSubmit"
-    );
-    let context = envelope["hookSpecificOutput"]["additionalContext"]
-        .as_str()
-        .unwrap();
+    let hook = bridge_pull(
+        root.path(),
+        "codex",
+        &socket,
+        &pull_request("deliver", "codex", "s1"),
+    )
+    .await;
+    let context = pull_item(&hook, "quota.capacity");
     // The fixture's reset lies far beyond a 5h period, so pace is unknown, not inferred.
     assert!(
         context.starts_with("Quota update · provider capacity order by pace"),
@@ -648,8 +640,8 @@ source = "fixture-source"
 }
 
 /// An ended Claude login is found by the real probe, reported by the real launcher function
-/// under a service-user handoff, and shown by status, snapshots and the hook; a restored login
-/// clears it. Only fake credentials are used and none of them is ever printed.
+/// under a service-user handoff, and shown by status, snapshots and `hook bridge-pull`; a
+/// restored login clears it. Only fake credentials are used and none of them is ever printed.
 #[tokio::test]
 async fn logged_out_claude_login_is_reported_end_to_end() {
     let root = tempfile::tempdir().unwrap();
@@ -750,27 +742,6 @@ source = "claude-oauth-usage"
                 .unwrap()
         }
     };
-    let hook = |input: &'static [u8]| {
-        let state = root.path().to_owned();
-        let socket = socket.clone();
-        async move {
-            let mut child = Command::new(binary())
-                .args(["hook", "context", "--host", "claude", "--socket"])
-                .arg(socket)
-                .env("XDG_STATE_HOME", state)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()
-                .unwrap();
-            child.stdin.take().unwrap().write_all(input).await.unwrap();
-            let output = child.wait_with_output().await.unwrap();
-            assert!(output.status.success() && output.stderr.is_empty());
-            String::from_utf8(output.stdout).unwrap()
-        }
-    };
-
     let failed = collect().await;
     assert!(!failed.status.success());
     assert_eq!(
@@ -821,11 +792,14 @@ source = "claude-oauth-usage"
         pace["result"]["providers"][0]["probe_failures"][0]["account_title"],
         "Claude Max (fixture)"
     );
-    let line = hook(br#"{"session_id":"one","hook_event_name":"UserPromptSubmit"}"#).await;
-    let envelope: Value = serde_json::from_str(&line).unwrap();
-    let context = envelope["hookSpecificOutput"]["additionalContext"]
-        .as_str()
-        .unwrap();
+    let reply = bridge_pull(
+        root.path(),
+        "claude",
+        &socket,
+        &pull_request("deliver", "claude", "one"),
+    )
+    .await;
+    let context = pull_item(&reply, "quota.capacity");
     let claude = context
         .lines()
         .find(|line| line.starts_with("claude"))
@@ -897,33 +871,78 @@ fn pace_capacity_reply(state: &str, remaining: f64) -> Value {
     }]}]}})
 }
 
-/// Runs the real hook CLI with an isolated XDG state home and returns stdout.
-async fn hook_cli(state_home: &Path, host: &str, socket: &Path, input: &[u8]) -> String {
-    let mut child = Command::new(binary())
-        .args(["hook", "context", "--host", host, "--socket"])
-        .arg(socket)
-        .env("XDG_STATE_HOME", state_home)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(input).await.unwrap();
-    let output = child.wait_with_output().await.unwrap();
-    assert!(output.status.success() && output.stderr.is_empty());
-    String::from_utf8(output.stdout).unwrap()
-}
+/// The retired `hook context` command accepts the old options, prints exactly
+/// `{}`, exits `0`, reads nothing, and creates or modifies no files.
+#[tokio::test]
+async fn retired_hook_context_prints_empty_object_without_touching_files() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let state = root.path().join("state");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for args in [
+        vec![
+            "hook",
+            "context",
+            "--host",
+            "codex",
+            "--socket",
+            "/nonexistent",
+            "--server-uid",
+            "999",
+        ],
+        vec!["hook", "context", "--host", "claude", "--max-chars", "1899"],
+        vec!["hook", "context"],
+    ] {
+        let mut child = Command::new(binary())
+            .args(&args)
+            .env("XDG_STATE_HOME", &state)
+            .env("HOME", root.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let output = tokio::time::timeout(Duration::from_secs(2), child.wait_with_output())
+            .await
+            .expect("retired hook must not read stdin")
+            .unwrap();
+        drop(stdin);
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"{}");
+        assert!(output.stderr.is_empty());
+    }
+    assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
 
-/// Checks that one hook envelope carries the bounded single-line outage notice.
-fn assert_outage_notice(output: &str) {
-    let envelope: Value = serde_json::from_str(output).unwrap();
-    let context = envelope["hookSpecificOutput"]["additionalContext"]
-        .as_str()
+    // An existing legacy ledger is left byte-for-byte in place.
+    let ledger = state.join("agent-quota/hook/sessions.json");
+    std::fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+    std::fs::write(&ledger, b"[[\"kept\"]]").unwrap();
+    let saved = std::fs::read(&ledger).unwrap();
+    let output = Command::new(binary())
+        .args([
+            "hook",
+            "context",
+            "--host",
+            "codex",
+            "--socket",
+            "/nonexistent",
+            "--server-uid",
+            "999",
+        ])
+        .env("XDG_STATE_HOME", &state)
+        .env("HOME", root.path())
+        .stdin(Stdio::null())
+        .output()
+        .await
         .unwrap();
-    let stamp = context.strip_prefix("Quota unavailable since ").unwrap();
-    assert_eq!(stamp.len(), 6);
-    assert!(stamp.ends_with('Z') && !stamp.contains('\n'));
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"{}");
+    assert!(output.stderr.is_empty());
+    assert_eq!(std::fs::read(&ledger).unwrap(), saved);
 }
 
 /// Builds one synthetic `bridge.pull.v1` UserPromptSubmit request.
@@ -1071,332 +1090,17 @@ fn assert_pull_outage_text(text: &str) {
     assert!(stamp.ends_with('Z') && !stamp.contains('\n'));
 }
 
-/// Without a reachable service the hook prints nothing and still exits successfully.
-#[tokio::test]
-async fn hook_context_is_silent_without_service() {
-    let root = tempfile::tempdir().unwrap();
-    for args in [
-        vec!["hook", "context"],
-        vec!["hook", "context", "--max-chars", "0"],
-    ] {
-        let output = Command::new(binary())
-            .args(&args)
-            .arg("--socket")
-            .arg(root.path().join("absent.sock"))
-            .stdin(Stdio::null())
-            .output()
-            .await
-            .unwrap();
-        assert!(output.status.success());
-        assert!(output.stdout.is_empty());
-        assert!(output.stderr.is_empty());
-    }
-    let relative = Command::new(binary())
-        .args(["hook", "context", "--socket", "relative.sock"])
-        .stdin(Stdio::null())
-        .output()
-        .await
-        .unwrap();
-    assert!(relative.status.success());
-    assert!(relative.stdout.is_empty());
-}
-
-/// Host lifecycle handling uses the real CLI, and SessionStart needs no live socket.
-#[tokio::test]
-async fn hook_context_reinjects_only_for_changed_session_context() {
-    let root = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    let socket = root.path().join("q.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let legacy = json!({"version":1,"result":{"schema_version":1,"evaluated_at":1000.0,
-        "coverage":{"state":"complete"},"providers":[{"provider":"codex","models":[{
-            "model":"gpt","status":"available"}]}]}});
-    let unsupported = json!({"version":1,"error":"unsupported_method"});
-    let server = tokio::spawn(async move {
-        for (method, result) in [
-            ("pace_capacity", pace_capacity_reply("steady", 63.0)),
-            ("pace_capacity", pace_capacity_reply("steady", 69.0)),
-            ("pace_capacity", pace_capacity_reply("steady", 70.0)),
-            ("pace_capacity", pace_capacity_reply("burn", 70.0)),
-            ("pace_capacity", pace_capacity_reply("burn", 70.0)),
-            ("pace_capacity", pace_capacity_reply("burn", 70.0)),
-            ("pace_capacity", pace_capacity_reply("burn", 70.0)),
-            ("pace_capacity", pace_capacity_reply("burn", 70.0)),
-            ("pace_capacity", unsupported),
-            ("capacity", legacy),
-        ] {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut stream = BufReader::new(stream);
-            let mut line = String::new();
-            stream.read_line(&mut line).await.unwrap();
-            assert_eq!(
-                serde_json::from_str::<Value>(&line).unwrap()["method"],
-                method
-            );
-            stream
-                .write_all(format!("{result}\n").as_bytes())
-                .await
-                .unwrap();
-        }
-    });
-    let prompt = br#"{"session_id":"example","hook_event_name":"UserPromptSubmit"}"#;
-    assert!(
-        hook_cli(root.path(), "codex", &socket, prompt)
-            .await
-            .contains("steady 5h 63%")
-    );
-    assert!(
-        hook_cli(root.path(), "codex", &socket, prompt)
-            .await
-            .is_empty()
-    );
-    assert!(
-        hook_cli(root.path(), "codex", &socket, prompt)
-            .await
-            .contains("steady 5h 70%")
-    );
-    assert!(
-        hook_cli(root.path(), "codex", &socket, prompt)
-            .await
-            .contains("1.000 burn 5h 70%")
-    );
-    let absent = root.path().join("absent.sock");
-    assert!(
-        hook_cli(root.path(), "claude", &absent, prompt)
-            .await
-            .is_empty()
-    );
-    let outage = hook_cli(root.path(), "codex", &absent, prompt).await;
-    assert_outage_notice(&outage);
-    assert!(
-        hook_cli(root.path(), "codex", &absent, prompt)
-            .await
-            .is_empty()
-    );
-    assert!(
-        hook_cli(root.path(), "codex", &socket, prompt)
-            .await
-            .contains("1.000 burn 5h 70%")
-    );
-    let compact =
-        br#"{"session_id":"example","hook_event_name":"SessionStart","source":"compact"}"#;
-    let absent = root.path().join("absent.sock");
-    assert!(
-        hook_cli(root.path(), "codex", &absent, compact)
-            .await
-            .is_empty()
-    );
-    assert!(
-        hook_cli(root.path(), "codex", &absent, prompt)
-            .await
-            .contains("Quota unavailable since ")
-    );
-    assert!(
-        hook_cli(root.path(), "codex", &absent, compact)
-            .await
-            .is_empty()
-    );
-    assert!(
-        hook_cli(root.path(), "codex", &absent, prompt)
-            .await
-            .is_empty()
-    );
-    assert!(
-        hook_cli(root.path(), "codex", &socket, prompt)
-            .await
-            .contains("1.000 burn 5h 70%")
-    );
-    assert!(
-        hook_cli(root.path(), "claude", &socket, prompt)
-            .await
-            .contains("Quota update")
-    );
-    assert!(
-        hook_cli(root.path(), "codex", &socket, b"invalid json")
-            .await
-            .contains("Quota update")
-    );
-    // An older service without the pace read yields the labeled legacy order.
-    let fallback = hook_cli(root.path(), "codex", &socket, prompt).await;
-    assert!(
-        fallback.contains("Quota pace unavailable (service lacks pace_capacity)"),
-        "{fallback}"
-    );
-    assert!(fallback.contains("codex: gpt available"), "{fallback}");
-    tokio::time::timeout(Duration::from_secs(1), server)
-        .await
-        .unwrap()
-        .unwrap();
-}
-
-/// Lifecycle sources refresh only their own session; startup and outages stay quiet.
-#[tokio::test]
-async fn hook_context_lifecycle_sources_and_sessions_stay_isolated() {
-    let root = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    let socket = root.path().join("q.sock");
-    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let reply = pace_capacity_reply("steady", 63.0);
-    let server = tokio::spawn(async move {
-        loop {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut stream = BufReader::new(stream);
-            let mut line = String::new();
-            stream.read_line(&mut line).await.unwrap();
-            assert_eq!(
-                serde_json::from_str::<Value>(&line).unwrap()["method"],
-                "pace_capacity"
-            );
-            stream
-                .write_all(format!("{reply}\n").as_bytes())
-                .await
-                .unwrap();
-        }
-    });
-    let prompt = |session: &str| {
-        json!({"session_id": session, "hook_event_name": "UserPromptSubmit"})
-            .to_string()
-            .into_bytes()
-    };
-    let lifecycle = |session: &str, source: &str| {
-        json!({"session_id": session, "hook_event_name": "SessionStart", "source": source})
-            .to_string()
-            .into_bytes()
-    };
-    let alpha = prompt("alpha");
-    let beta = prompt("beta");
-    let startup = lifecycle("alpha", "startup");
-    let compact = lifecycle("alpha", "compact");
-    let clear = lifecycle("alpha", "clear");
-    let resume = lifecycle("alpha", "resume");
-    let absent = root.path().join("absent.sock");
-    // First unavailable is silent per session; a delivered digest stays per session.
-    assert!(
-        hook_cli(root.path(), "codex", &absent, &alpha)
-            .await
-            .is_empty()
-    );
-    assert!(
-        hook_cli(root.path(), "codex", &absent, &beta)
-            .await
-            .is_empty()
-    );
-    assert!(
-        hook_cli(root.path(), "codex", &socket, &beta)
-            .await
-            .contains("steady 5h 63%")
-    );
-    assert!(
-        hook_cli(root.path(), "codex", &socket, &alpha)
-            .await
-            .contains("steady 5h 63%")
-    );
-    assert!(
-        hook_cli(root.path(), "codex", &socket, &alpha)
-            .await
-            .is_empty()
-    );
-    // Startup leaves the delivered digest intact; compact invalidates it once.
-    assert!(
-        hook_cli(root.path(), "codex", &absent, &startup)
-            .await
-            .is_empty()
-    );
-    assert!(
-        hook_cli(root.path(), "codex", &socket, &alpha)
-            .await
-            .is_empty()
-    );
-    assert!(
-        hook_cli(root.path(), "codex", &absent, &compact)
-            .await
-            .is_empty()
-    );
-    assert!(
-        hook_cli(root.path(), "codex", &socket, &alpha)
-            .await
-            .contains("steady 5h 63%")
-    );
-    assert!(
-        hook_cli(root.path(), "codex", &socket, &alpha)
-            .await
-            .is_empty()
-    );
-    // Clear and resume each invalidate the same unchanged digest.
-    assert!(
-        hook_cli(root.path(), "codex", &absent, &clear)
-            .await
-            .is_empty()
-    );
-    assert!(
-        hook_cli(root.path(), "codex", &socket, &alpha)
-            .await
-            .contains("steady 5h 63%")
-    );
-    assert!(
-        hook_cli(root.path(), "codex", &absent, &resume)
-            .await
-            .is_empty()
-    );
-    assert!(
-        hook_cli(root.path(), "codex", &socket, &alpha)
-            .await
-            .contains("steady 5h 63%")
-    );
-    // Alpha's invalidations do not refresh beta.
-    assert!(
-        hook_cli(root.path(), "codex", &socket, &beta)
-            .await
-            .is_empty()
-    );
-    // An outage reports once per session and never across clear or compact.
-    let outage = hook_cli(root.path(), "codex", &absent, &beta).await;
-    assert_outage_notice(&outage);
-    assert!(
-        hook_cli(root.path(), "codex", &absent, &beta)
-            .await
-            .is_empty()
-    );
-    for source in [lifecycle("beta", "clear"), lifecycle("beta", "compact")] {
-        assert!(
-            hook_cli(root.path(), "codex", &absent, &source)
-                .await
-                .is_empty()
-        );
-        assert!(
-            hook_cli(root.path(), "codex", &absent, &beta)
-                .await
-                .is_empty()
-        );
-    }
-    // Beta's outage leaves alpha's delivered digest unchanged and suppressed.
-    assert!(
-        hook_cli(root.path(), "codex", &socket, &alpha)
-            .await
-            .is_empty()
-    );
-    // Recovery with the unchanged digest re-emits exactly once.
-    assert!(
-        hook_cli(root.path(), "codex", &socket, &beta)
-            .await
-            .contains("steady 5h 63%")
-    );
-    assert!(
-        hook_cli(root.path(), "codex", &socket, &beta)
-            .await
-            .is_empty()
-    );
-    server.abort();
-}
-
 /// Bridge Pull tracks changes only through cookies in both modes and hosts,
-/// ignores the legacy ledger, and re-emits once after outage or refresh.
+/// leaves an existing legacy ledger untouched, and re-emits once after outage or refresh.
 #[tokio::test]
-async fn hook_bridge_pull_uses_cookies_without_legacy_ledger_state() {
+async fn hook_bridge_pull_uses_cookies_without_local_state() {
     let root = tempfile::tempdir().unwrap();
     std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let ledger = root.path().join("agent-quota/hook/sessions.json");
+    std::fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+    std::fs::write(&ledger, b"[]").unwrap();
+    std::fs::set_permissions(&ledger, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let saved = std::fs::read(&ledger).unwrap();
     let socket = root.path().join("q.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -1409,7 +1113,6 @@ async fn hook_bridge_pull_uses_cookies_without_legacy_ledger_state() {
         vec![
             ("pace_capacity", pace_capacity_reply("steady", 63.0)),
             ("pace_capacity", pace_capacity_reply("steady", 63.0)),
-            ("pace_capacity", pace_capacity_reply("steady", 63.0)),
             ("pace_capacity", pace_capacity_reply("steady", 69.0)),
             ("pace_capacity", pace_capacity_reply("steady", 63.0)),
             ("pace_capacity", pace_capacity_reply("steady", 70.0)),
@@ -1420,14 +1123,6 @@ async fn hook_bridge_pull_uses_cookies_without_legacy_ledger_state() {
             ("capacity", legacy),
         ],
     );
-    let legacy_prompt = br#"{"session_id":"s1","hook_event_name":"UserPromptSubmit"}"#;
-    assert!(
-        hook_cli(root.path(), "codex", &socket, legacy_prompt)
-            .await
-            .contains("steady 5h 63%")
-    );
-    let ledger = root.path().join("agent-quota/hook/sessions.json");
-    let saved = std::fs::read(&ledger).unwrap();
     let mut first = pull_request("deliver", "codex", "s1");
     first["native"]["tool_input"] = json!({"secret":"SYNTHETIC_PULL_SECRET"});
     let delivered = bridge_pull(root.path(), "codex", &socket, &first).await;
@@ -1516,6 +1211,10 @@ async fn hook_bridge_pull_uses_cookies_without_legacy_ledger_state() {
     assert_quota_cookie(fallback["cookie"].as_str().unwrap());
     assert!(!fallback.to_string().contains("SYNTHETIC_PULL_SECRET"));
     assert_eq!(std::fs::read(&ledger).unwrap(), saved);
+    assert_eq!(
+        std::fs::read_dir(ledger.parent().unwrap()).unwrap().count(),
+        1
+    );
     tokio::time::timeout(Duration::from_secs(5), server)
         .await
         .unwrap()
@@ -1849,11 +1548,11 @@ async fn hook_bridge_pull_enforces_byte_budget_and_deadline() {
     assert!(!root.path().join("agent-quota").exists());
 }
 
-/// Bridge Pull matches the legacy 1899-character hook cap on a long multibyte
-/// block without splitting lines or UTF-8, and refuses oversize bytes without
-/// advancing the cookie.
+/// Bridge Pull enforces the shared 1899-character default renderer cap on a long
+/// multibyte block without splitting lines or UTF-8, and refuses oversize bytes
+/// without advancing the cookie.
 #[tokio::test]
-async fn hook_bridge_pull_matches_legacy_cap_on_long_multibyte_block() {
+async fn hook_bridge_pull_enforces_default_cap_on_long_multibyte_block() {
     let root = tempfile::tempdir().unwrap();
     std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let socket = root.path().join("q.sock");
@@ -1875,27 +1574,20 @@ async fn hook_bridge_pull_matches_legacy_cap_on_long_multibyte_block() {
             ("pace_capacity", long.clone()),
             ("pace_capacity", long.clone()),
             ("pace_capacity", long.clone()),
-            ("pace_capacity", long.clone()),
         ],
     );
-    let legacy_state = root.path().join("legacy-state");
-    std::fs::create_dir(&legacy_state).unwrap();
-    std::fs::set_permissions(&legacy_state, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let prompt = br#"{"session_id":"legacy","hook_event_name":"UserPromptSubmit"}"#;
-    let output = hook_cli(&legacy_state, "codex", &socket, prompt).await;
-    let envelope: Value = serde_json::from_str(&output).unwrap();
-    let legacy = envelope["hookSpecificOutput"]["additionalContext"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let mut request = pull_request("deliver", "codex", "s1");
+    request["max_bytes"] = json!(65536);
+    let wide = bridge_pull(root.path(), "codex", &socket, &request).await;
+    let default_block = pull_item(&wide, "quota.capacity").to_owned();
     const HOOK_DEFAULT_CHARS: usize = 1899;
     assert!(
-        legacy.chars().count() <= HOOK_DEFAULT_CHARS,
+        default_block.chars().count() <= HOOK_DEFAULT_CHARS,
         "{}",
-        legacy.chars().count()
+        default_block.chars().count()
     );
-    assert!(legacy.len() > HOOK_DEFAULT_CHARS);
-    let lines: Vec<_> = legacy.lines().collect();
+    assert!(default_block.len() > HOOK_DEFAULT_CHARS);
+    let lines: Vec<_> = default_block.lines().collect();
     assert!(lines.last().unwrap().starts_with("More providers omitted;"));
     assert!(
         lines[lines.len() - 2].starts_with('p') && lines[lines.len() - 2].contains(" · "),
@@ -1907,16 +1599,12 @@ async fn hook_bridge_pull_matches_legacy_cap_on_long_multibyte_block() {
             .iter()
             .all(|line| line.starts_with('p') && line.contains(" · ") && line.ends_with(')'))
     );
-    let mut request = pull_request("deliver", "codex", "s1");
-    request["max_bytes"] = json!(65536);
-    let wide = bridge_pull(root.path(), "codex", &socket, &request).await;
-    assert_eq!(pull_item(&wide, "quota.capacity"), legacy);
     let cookie = wide["cookie"].as_str().unwrap().to_owned();
     assert_quota_cookie(&cookie);
-    let exact_bytes = u32::try_from(legacy.len()).unwrap();
+    let exact_bytes = u32::try_from(default_block.len()).unwrap();
     request["max_bytes"] = json!(exact_bytes);
     let exact = bridge_pull(root.path(), "codex", &socket, &request).await;
-    assert_eq!(pull_item(&exact, "quota.capacity"), legacy);
+    assert_eq!(pull_item(&exact, "quota.capacity"), default_block);
     assert_eq!(exact["cookie"], cookie.as_str());
     // The character cap alone fits, but the UTF-8 byte count exceeds the same budget.
     request["max_bytes"] = json!(HOOK_DEFAULT_CHARS);

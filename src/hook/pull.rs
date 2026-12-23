@@ -1,8 +1,7 @@
 //! Opt-in Bridge Pull v1 producer that answers one prompt or session-start request.
 //!
-//! Delivery state lives in the caller's last-delivered cookie; this module never
-//! reads or writes the legacy hook ledger and performs the same work in both
-//! `deliver` and `shadow` modes.
+//! Delivery state lives in the caller's last-delivered cookie; this module keeps
+//! no local state and performs the same work in both `deliver` and `shadow` modes.
 
 use crate::{HookFetch, Host, fetch_hook_block};
 use bridge_protocol::{

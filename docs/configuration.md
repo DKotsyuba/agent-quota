@@ -79,7 +79,7 @@ Both credit settings accept numbers from `0.0` to `2.0`. The reset floor is
 applied before the historical reset multiplier `1 + n/(n + 1)`; a zero floor
 keeps that multiplier on positive plan scores. A zero paid bonus removes the
 paid-credit increase. These settings affect the order reported by
-`capacity` and `get_capacity`, not the pace order used by the hook. They do not
+`capacity` and `get_capacity`, not the pace order used by `hook bridge-pull`. They do not
 authorize credit spending.
 
 Pace thresholds and score formulas are fixed by pace policy version 1 and have
@@ -98,7 +98,7 @@ the owner's own Claude Code subscription. Quota collects it exactly like any
 other source, and it appears with `"observe_only": true` in `snapshot` and
 `pace_snapshot` for the dashboard. Agents and Agent Run never see it:
 
-- absent from `capacity`, `pace_capacity` and the UserPromptSubmit hook lines;
+- absent from `capacity`, `pace_capacity` and `hook bridge-pull` context lines;
 - never a priority target: `priority_list` omits a provider offered only by
   observe-only sources and `priority_set` answers `unknown_provider`;
 - no owner reserve, even with `owner_reserve = true`, since agents do not share it.
@@ -171,9 +171,9 @@ documented in the API.
 ## Login hint
 
 `login_hint = "run /login"` on a `[[sources]]` entry (optional; at most 128 UTF-8
-bytes, printable, no leading or trailing space) is the instruction the hook and
-`status` show while the login behind that source has ended (`credential_logged_out`,
-see [probe failures](api.md#probe-failures)). Without it the hook says
+bytes, printable, no leading or trailing space) is the instruction `hook bridge-pull`
+and `status` show while the login behind that source has ended (`credential_logged_out`,
+see [probe failures](api.md#probe-failures)). Without it `hook bridge-pull` says
 `log in again`. Put the exact command or step for that account, for example the
 `/login` of the right Claude profile:
 
@@ -184,7 +184,7 @@ title = "Claude Max (work)"
 login_hint = "run /login"
 ```
 
-The hook then reads `claude · LOGGED OUT since 07:46 — run /login for account
+`hook bridge-pull` then reads `claude · LOGGED OUT since 07:46 — run /login for account
 Claude Max (work)`. The text is cosmetic: it does not affect collection or ranking.
 Changing it changes the configuration revision like any edit.
 

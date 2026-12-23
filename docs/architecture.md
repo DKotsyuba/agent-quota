@@ -65,9 +65,9 @@ The versioned [pace reads](api.md#pace-reads) add a quota-only order by even-use
 balance per physical window, with burn/steady/conserve states, an opt-in Claude
 weekly owner reserve, runtime [owner priority](api.md#owner-priority) rules, and
 hysteresis anchors that only ingest writes. `observe_only` sources are collected
-for dashboard snapshots and omitted from agent-facing capacity reads, hooks, and
-priority targets. The hook reads the pace order; legacy reads keep their schemas
-and meanings.
+for dashboard snapshots and omitted from agent-facing capacity reads, the hook
+producer, and priority targets. `hook bridge-pull` reads the pace order; legacy
+reads keep their schemas and meanings.
 A service result is a timed observation, not a reservation or an atomic promise
 about a later agent-run launch. Quota is treated as unknown when this
 service is unavailable; native quota refusals are not sent back to this service.
