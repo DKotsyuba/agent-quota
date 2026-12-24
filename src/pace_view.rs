@@ -128,6 +128,8 @@ pub(crate) struct PaceAccountView {
     /// only: no ranking reads it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan: Option<Value>,
+    /// Owner display name, or null. Presentation only: no ranking reads it.
+    pub label: Option<String>,
     /// Non-secret subscription identity, omitted when nothing is known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub identity: Option<Value>,
@@ -1059,6 +1061,7 @@ mod tests {
             account: id.into(),
             observe_only: false,
             plan: None,
+            label: None,
             identity: None,
             probe_failures: Vec::new(),
             windows,

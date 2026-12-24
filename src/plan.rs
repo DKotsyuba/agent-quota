@@ -6,6 +6,7 @@
 //! audit entry.
 
 use crate::priority;
+use crate::setting::AccountSetting;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -13,11 +14,6 @@ use serde_json::{Value, json};
 pub(crate) const MIN_PRICE_USD: f64 = 0.01;
 /// Largest accepted price in US dollars.
 pub(crate) const MAX_PRICE_USD: f64 = 10_000.0;
-/// Number of audit entries per page when the request names none.
-pub(crate) const AUDIT_DEFAULT_LIMIT: usize = 50;
-/// Largest accepted audit page size.
-pub(crate) const AUDIT_MAX_LIMIT: usize = 200;
-
 /// Billing period of a plan price. Only `month` exists; the field is kept so a
 /// later `year` can be added without a protocol change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,16 +56,6 @@ impl Plan {
     }
 }
 
-/// A validated write request, before the server assigns time and revision.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Change {
-    pub account: String,
-    /// `None` clears the account's plan.
-    pub set: Option<SetPlan>,
-    pub expected_revision: u64,
-    pub request_id: String,
-}
-
 /// Requested value of a `plan_set`.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SetPlan {
@@ -78,15 +64,31 @@ pub(crate) struct SetPlan {
     pub note: Option<String>,
 }
 
-impl Change {
-    /// Canonical request payload; a replayed request id must match it exactly.
-    pub(crate) fn payload(&self) -> String {
-        let set = self
-            .set
-            .as_ref()
-            .map(|set| json!({"price_usd":set.price_usd,"period":set.period,"note":set.note}));
-        json!({"account":self.account,"set":set,"expected_revision":self.expected_revision})
-            .to_string()
+impl AccountSetting for SetPlan {
+    const KIND: &'static str = "plan";
+    type Record = Plan;
+
+    /// The requested price, period and note.
+    fn payload(&self) -> Value {
+        json!({"price_usd":self.price_usd,"period":self.period,"note":self.note})
+    }
+
+    /// The plan as committed.
+    fn record(&self, account: &str, set_at: f64, set_by_uid: u32, revision: u64) -> Plan {
+        Plan {
+            account: account.to_owned(),
+            price_usd: self.price_usd,
+            period: self.period,
+            note: self.note.clone(),
+            set_at,
+            set_by_uid,
+            revision,
+        }
+    }
+
+    /// The priced account.
+    fn account(record: &Plan) -> &str {
+        &record.account
     }
 }
 
@@ -110,42 +112,6 @@ pub(crate) fn set_plan(
         period,
         note,
     })
-}
-
-/// Result of an applied write, stored verbatim for idempotent replay.
-pub(crate) fn applied(
-    change: &Change,
-    revision: u64,
-    audit_id: i64,
-    previous: Option<&Plan>,
-    plan: Option<&Plan>,
-) -> Value {
-    json!({"status":"applied","request_id":change.request_id,"account":change.account,
-        "plan_revision":revision,"audit_id":audit_id,"previous":previous,"plan":plan,
-        "replayed":false})
-}
-
-/// Result of a write refused by a stale expected revision; nothing was stored.
-pub(crate) fn conflict(change: &Change, revision: u64, current: Option<&Plan>) -> Value {
-    json!({"status":"conflict","request_id":change.request_id,"account":change.account,
-        "expected_revision":change.expected_revision,"plan_revision":revision,
-        "plan":current,"replayed":false})
-}
-
-/// One append-only audit entry.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub(crate) struct AuditEntry {
-    pub id: i64,
-    pub revision: u64,
-    /// Server commit time in Unix seconds.
-    pub at: f64,
-    pub actor_uid: u32,
-    pub request_id: String,
-    /// `set` or `clear`.
-    pub action: String,
-    pub account: String,
-    pub old: Option<Plan>,
-    pub new: Option<Plan>,
 }
 
 #[cfg(test)]

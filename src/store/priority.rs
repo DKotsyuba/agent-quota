@@ -49,16 +49,25 @@ fn decode(text: Option<String>) -> std::result::Result<Option<Rule>, PriorityErr
         .transpose()
 }
 
-/// Reads one provider's stored rule.
-fn rule(tx: &Transaction<'_>, provider: &str) -> std::result::Result<Option<Rule>, PriorityError> {
-    decode(
-        tx.query_row(
+/// Reads one stored provider rule, or with `model` that model's rule.
+fn rule(
+    tx: &Transaction<'_>,
+    provider: &str,
+    model: Option<&str>,
+) -> std::result::Result<Option<Rule>, PriorityError> {
+    let text = match model {
+        None => tx.query_row(
             "SELECT rule_json FROM quota_priority_rules WHERE provider=?",
             [provider],
             |row| row.get(0),
-        )
-        .optional()?,
-    )
+        ),
+        Some(model) => tx.query_row(
+            "SELECT rule_json FROM quota_priority_model_rules WHERE provider=? AND model=?",
+            [provider, model],
+            |row| row.get(0),
+        ),
+    };
+    decode(text.optional()?)
 }
 
 /// Returns the stored result of a matching replay, or a conflict for another actor or payload.
@@ -86,7 +95,9 @@ fn replay(
 }
 
 impl QuotaStore {
-    /// Creates the additive rule and audit tables; older binaries ignore them.
+    /// Creates the additive rule and audit tables and adds the nullable audit
+    /// `model` column to an older audit table. Older binaries ignore both and keep
+    /// reading and writing provider rules.
     pub(super) fn priority_schema(tx: &Transaction<'_>) -> Result<()> {
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS quota_priority_rules (\
@@ -95,22 +106,37 @@ impl QuotaStore {
              id INTEGER PRIMARY KEY AUTOINCREMENT, revision INTEGER NOT NULL UNIQUE,\
              at REAL NOT NULL, actor_uid INTEGER NOT NULL, request_id TEXT NOT NULL UNIQUE,\
              action TEXT NOT NULL, provider TEXT NOT NULL, payload TEXT NOT NULL,\
-             old_json TEXT, new_json TEXT, result_json TEXT NOT NULL);",
+             old_json TEXT, new_json TEXT, result_json TEXT NOT NULL);\
+             CREATE TABLE IF NOT EXISTS quota_priority_model_rules (\
+             provider TEXT NOT NULL, model TEXT NOT NULL, rule_json TEXT NOT NULL,\
+             PRIMARY KEY(provider,model));",
         )?;
+        let has_model: i64 = tx.query_row(
+            "SELECT count(*) FROM pragma_table_info('quota_priority_audit') WHERE name='model'",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_model == 0 {
+            tx.execute_batch("ALTER TABLE quota_priority_audit ADD COLUMN model TEXT;")?;
+        }
         Ok(())
     }
 
-    /// Reads the priority revision and every stored rule, expired ones included.
+    /// Reads the priority revision and every stored rule, expired ones included:
+    /// provider rules by provider, then model rules by provider and model.
     pub fn priority_rules(&self) -> std::result::Result<(u64, Vec<Rule>), PriorityError> {
         let revision = current_revision(&self.conn)?;
-        let mut statement = self
-            .conn
-            .prepare("SELECT rule_json FROM quota_priority_rules ORDER BY provider")?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
         let mut rules = Vec::new();
-        for row in rows {
-            if let Some(rule) = decode(Some(row?))? {
-                rules.push(rule);
+        for query in [
+            "SELECT rule_json FROM quota_priority_rules ORDER BY provider",
+            "SELECT rule_json FROM quota_priority_model_rules ORDER BY provider,model",
+        ] {
+            let mut statement = self.conn.prepare(query)?;
+            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                if let Some(rule) = decode(Some(row?))? {
+                    rules.push(rule);
+                }
             }
         }
         Ok((revision, rules))
@@ -149,7 +175,7 @@ impl QuotaStore {
             return Ok(result);
         }
         let current = current_revision(&tx)?;
-        let previous = rule(&tx, &change.provider)?;
+        let previous = rule(&tx, &change.provider, change.model.as_deref())?;
         if current != change.expected_revision {
             tx.commit()?;
             return Ok(priority::conflict(change, current, previous.as_ref()));
@@ -158,6 +184,7 @@ impl QuotaStore {
         let stored_revision = i64::try_from(revision).map_err(|_| PriorityError::Store)?;
         let new = change.set.as_ref().map(|set| Rule {
             provider: change.provider.clone(),
+            model: change.model.clone(),
             multiplier: set.multiplier,
             excluded: set.excluded,
             expiry: set.expiry,
@@ -174,20 +201,29 @@ impl QuotaStore {
                 .map_err(|_| PriorityError::Store)
         };
         let (old_json, new_json) = (encode(&previous)?, encode(&new)?);
-        match &new_json {
-            Some(json) => tx.execute(
+        match (&new_json, change.model.as_deref()) {
+            (Some(json), None) => tx.execute(
                 "INSERT INTO quota_priority_rules(provider,rule_json) VALUES(?1,?2) \
                  ON CONFLICT(provider) DO UPDATE SET rule_json=excluded.rule_json",
                 params![change.provider, json],
             )?,
-            None => tx.execute(
+            (Some(json), Some(model)) => tx.execute(
+                "INSERT INTO quota_priority_model_rules(provider,model,rule_json) VALUES(?1,?2,?3) \
+                 ON CONFLICT(provider,model) DO UPDATE SET rule_json=excluded.rule_json",
+                params![change.provider, model, json],
+            )?,
+            (None, None) => tx.execute(
                 "DELETE FROM quota_priority_rules WHERE provider=?",
                 [&change.provider],
             )?,
+            (None, Some(model)) => tx.execute(
+                "DELETE FROM quota_priority_model_rules WHERE provider=? AND model=?",
+                [&change.provider, model],
+            )?,
         };
         tx.execute(
-            "INSERT INTO quota_priority_audit(revision,at,actor_uid,request_id,action,provider,payload,old_json,new_json,result_json) \
-             VALUES(?,?,?,?,?,?,?,?,?,'')",
+            "INSERT INTO quota_priority_audit(revision,at,actor_uid,request_id,action,provider,model,payload,old_json,new_json,result_json) \
+             VALUES(?,?,?,?,?,?,?,?,?,?,'')",
             params![
                 stored_revision,
                 at,
@@ -195,6 +231,7 @@ impl QuotaStore {
                 change.request_id,
                 if new.is_some() { "set" } else { "clear" },
                 change.provider,
+                change.model,
                 change.payload(),
                 old_json,
                 new_json
@@ -217,7 +254,7 @@ impl QuotaStore {
         limit: usize,
     ) -> std::result::Result<Vec<AuditEntry>, PriorityError> {
         let mut statement = self.conn.prepare(
-            "SELECT id,revision,at,actor_uid,request_id,action,provider,old_json,new_json \
+            "SELECT id,revision,at,actor_uid,request_id,action,provider,old_json,new_json,model \
              FROM quota_priority_audit WHERE id < ? ORDER BY id DESC LIMIT ?",
         )?;
         let rows = statement.query_map(
@@ -236,12 +273,13 @@ impl QuotaStore {
                     row.get::<_, String>(6)?,
                     row.get::<_, Option<String>>(7)?,
                     row.get::<_, Option<String>>(8)?,
+                    row.get::<_, Option<String>>(9)?,
                 ))
             },
         )?;
         let mut entries = Vec::new();
         for row in rows {
-            let (id, revision, at, actor, request_id, action, provider, old, new) = row?;
+            let (id, revision, at, actor, request_id, action, provider, old, new, model) = row?;
             entries.push(AuditEntry {
                 id,
                 revision: u64::try_from(revision).map_err(|_| PriorityError::Store)?,
@@ -250,6 +288,7 @@ impl QuotaStore {
                 request_id,
                 action,
                 provider,
+                model,
                 old: decode(old)?,
                 new: decode(new)?,
             });

@@ -1,6 +1,6 @@
 //! Bounded local IPC authenticated by operating-system credentials. Reads are open to
 //! allowed peers; ingestion, redemption requests and launcher steps have their own grants.
-//! Priority and plan writes reach the service with the peer UID, which it checks
+//! Priority, plan and label writes reach the service with the peer UID, which it checks
 //! against the configured writers.
 //!
 //! The socket directory and service UID are trusted administration boundaries.
@@ -50,7 +50,7 @@ pub(crate) struct Request {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation: Option<Value>,
     /// Redemption target account, the account whose request a launcher claims,
-    /// or the account targeted by `plan_set` or `plan_clear`.
+    /// or the account targeted by a plan or label write.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
     /// Inventory credit to redeem.
@@ -62,7 +62,8 @@ pub(crate) struct Request {
     /// Executor verdict submitted by the owner-only `redeem_report`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<Value>,
-    /// Provider alias targeted by `priority_set` or `priority_clear`.
+    /// Provider alias targeted by `priority_set` or `priority_clear`; `model`
+    /// then narrows the write to that model's rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     /// Owner factor of `priority_set`, 0.5–3.0.
@@ -95,6 +96,9 @@ pub(crate) struct Request {
     /// Optional short owner note of `plan_set`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Display name of `label_set`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     /// Authenticated peer UID, set by the server after accepting the connection.
     #[serde(skip)]
     pub peer_uid: Option<u32>,
@@ -127,6 +131,8 @@ fn mutating_method(method: &str) -> bool {
             | "priority_clear"
             | "plan_set"
             | "plan_clear"
+            | "label_set"
+            | "label_clear"
     )
 }
 
@@ -212,8 +218,9 @@ fn validate_request(request: &Request) -> Result<(), &'static str> {
     let no_plan = request.price_usd.is_none() && request.period.is_none() && request.note.is_none();
     let no_write_metadata = request.request_id.is_none() && request.expected_revision.is_none();
     let no_page = request.limit.is_none() && request.before.is_none();
-    let plain = no_redeem && no_priority && no_plan && no_write_metadata && no_page;
-    let audit = unscoped && no_redeem && no_priority && no_plan;
+    let no_label = request.label.is_none();
+    let plain = no_redeem && no_priority && no_plan && no_label && no_write_metadata && no_page;
+    let audit = unscoped && no_redeem && no_priority && no_plan && no_label;
     let valid_page = request.limit.is_none_or(|limit| limit >= 1)
         && request.before.is_none_or(|before| before >= 1);
     let short = |text: Option<&str>| text.is_some_and(|text| bounded_text(text, 128));
@@ -226,7 +233,9 @@ fn validate_request(request: &Request) -> Result<(), &'static str> {
             .is_none_or(|model| bounded_text(model, 256))
     };
     let valid = match request.method.as_str() {
-        "status" | "scope_options" | "plan_list" | "priority_list" => plain && unscoped,
+        "status" | "scope_options" | "plan_list" | "label_list" | "priority_list" => {
+            plain && unscoped
+        }
         "snapshot" | "pace_snapshot" => {
             plain && request.accounts.len() <= 256 && request.observation.is_none() && model()
         }
@@ -255,13 +264,15 @@ fn validate_request(request: &Request) -> Result<(), &'static str> {
                 && request.request_id.is_none()
                 && request.outcome.is_some()
         }
-        // Unlike priority_audit, plan_audit has always ignored optional write metadata.
-        "plan_audit" => audit && valid_page,
+        // Unlike priority_audit, plan_audit has always ignored optional write
+        // metadata; label_audit follows it.
+        "plan_audit" | "label_audit" => audit && valid_page,
         "priority_audit" => audit && valid_page && no_write_metadata,
         "plan_set" | "plan_clear" => {
             unscoped
                 && no_credit_or_outcome
                 && no_priority
+                && no_label
                 && short(request.account.as_deref())
                 && write_metadata()
                 && if request.method == "plan_clear" {
@@ -272,10 +283,29 @@ fn validate_request(request: &Request) -> Result<(), &'static str> {
                         && request.note.as_ref().is_none_or(|note| note.len() <= 1024)
                 }
         }
-        "priority_set" | "priority_clear" => {
+        "label_set" | "label_clear" => {
             unscoped
+                && no_credit_or_outcome
+                && no_priority
+                && no_plan
+                && short(request.account.as_deref())
+                && write_metadata()
+                && if request.method == "label_clear" {
+                    no_label
+                } else {
+                    request
+                        .label
+                        .as_ref()
+                        .is_some_and(|label| label.len() <= 1024)
+                }
+        }
+        "priority_set" | "priority_clear" => {
+            request.accounts.is_empty()
+                && request.observation.is_none()
+                && model()
                 && no_redeem
                 && no_plan
+                && no_label
                 && short(request.provider.as_deref())
                 && write_metadata()
                 && if request.method == "priority_clear" {
@@ -993,6 +1023,52 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// `model` is accepted by priority writes only, and label methods take
+    /// exactly the plan fields with `label` as the value.
+    #[test]
+    fn model_rule_and_label_field_sets_are_exact() {
+        let id = "11111111-1111-4111-8111-111111111111";
+        let check = |value: Value| {
+            let request: Request = serde_json::from_value(value).expect("request shape");
+            validate_request(&request)
+        };
+        assert!(mutating_method("label_set") && mutating_method("label_clear"));
+        for good in [
+            serde_json::json!({"version":1,"method":"priority_set","provider":"glm","model":"m",
+                "excluded":true,"expiry":"day","expected_revision":0,"request_id":id}),
+            serde_json::json!({"version":1,"method":"priority_clear","provider":"glm","model":"m",
+                "expected_revision":0,"request_id":id}),
+            serde_json::json!({"version":1,"method":"label_list"}),
+            serde_json::json!({"version":1,"method":"label_audit","limit":10,"before":5}),
+            serde_json::json!({"version":1,"method":"label_set","account":"a","label":"A",
+                "expected_revision":0,"request_id":id}),
+            serde_json::json!({"version":1,"method":"label_clear","account":"a",
+                "expected_revision":0,"request_id":id}),
+        ] {
+            assert_eq!(check(good.clone()), Ok(()), "{good}");
+        }
+        for bad in [
+            serde_json::json!({"version":1,"method":"priority_list","model":"m"}),
+            serde_json::json!({"version":1,"method":"priority_clear","provider":"glm","model":"",
+                "expected_revision":0,"request_id":id}),
+            serde_json::json!({"version":1,"method":"priority_clear","provider":"glm","label":"A",
+                "expected_revision":0,"request_id":id}),
+            serde_json::json!({"version":1,"method":"plan_clear","account":"a","label":"A",
+                "expected_revision":0,"request_id":id}),
+            serde_json::json!({"version":1,"method":"snapshot","label":"A"}),
+            serde_json::json!({"version":1,"method":"label_list","account":"a"}),
+            serde_json::json!({"version":1,"method":"label_audit","label":"A"}),
+            serde_json::json!({"version":1,"method":"label_set","account":"a",
+                "expected_revision":0,"request_id":id}),
+            serde_json::json!({"version":1,"method":"label_clear","account":"a","label":"A",
+                "expected_revision":0,"request_id":id}),
+            serde_json::json!({"version":1,"method":"label_set","account":"a","label":"A",
+                "note":"n","expected_revision":0,"request_id":id}),
+        ] {
+            assert_eq!(check(bad.clone()), Err("invalid_request"), "{bad}");
+        }
     }
 
     /// Plan methods reach the handler with the peer UID; their field sets are exact.

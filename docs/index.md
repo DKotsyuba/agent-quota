@@ -12,7 +12,7 @@ This index maps the documentation for Agent Quota (release `0.5.4`). Start with 
 ## Architecture and contracts
 
 - [Architecture](architecture.md) — resident service internals, collector boundaries, SQLite storage, forecasts and pace policy, socket UID authentication, and MCP frontend lifecycle.
-- [Local API](api.md) — Unix socket protocol v1 wire contract (`status`, `scope_options`, `snapshot`, `capacity`, `pace_snapshot`, `pace_capacity`, `priority_*`, `plan_*`, `redeem_*`, `ingest`), account identity, probe failures, and external probes.
+- [Local API](api.md) — Unix socket protocol v1 wire contract (`status`, `scope_options`, `snapshot`, `capacity`, `pace_snapshot`, `pace_capacity`, `priority_*`, `plan_*`, `label_*`, `redeem_*`, `ingest`), account identity, probe failures, and external probes.
 - [Agent Run integration](quota-integration.md) — product boundary between Agent Quota and Agent Run, admission and unknown-fallback semantics, exhaustion latches, and unimplemented Bridge warnings.
 - [Security boundary](../SECURITY.md) — trust boundaries, credential isolation, and redemption authorization.
 

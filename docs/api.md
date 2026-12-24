@@ -4,7 +4,7 @@ The resident service exposes protocol version 1 as one newline-delimited JSON
 request and response per Unix socket connection. Reads use persisted observations;
 they do not run collectors or start model turns. The only client-initiated
 changes are the separately authorized [reset-credit redemption](#reset-credit-redemption),
-[owner priority](#owner-priority) writes and [plan price](#plan-prices) writes. The service and client authenticate
+[owner priority](#owner-priority) writes, [plan price](#plan-prices) writes and [display name](#display-names) writes. The service and client authenticate
 the local peer by UID. The default socket is owner-only; a separate explicitly
 allowlisted client UID requires an operator-prepared setgid socket directory.
 Clients must configure the expected service UID when it differs from their own.
@@ -575,6 +575,7 @@ configured `priority_multiplier` weights are unaffected.
 {"version":1,"method":"priority_audit","limit":50,"before":120}
 {"version":1,"method":"priority_set","provider":"glm","multiplier":2.0,"expiry":"until_reset","reason":"burn before reset","expected_revision":3,"request_id":"0b6f1f0e-8d0a-4c55-9d0e-2f3b6a7c8d9e"}
 {"version":1,"method":"priority_set","provider":"claude","excluded":true,"expiry":"day","expected_revision":4,"request_id":"5d0c8a7e-1f2b-4c3d-8e4f-5a6b7c8d9e0f"}
+{"version":1,"method":"priority_set","provider":"claude","model":"opus","excluded":true,"expiry":"forever","expected_revision":5,"request_id":"3c2b1a0f-9e8d-4c7b-8a6f-5e4d3c2b1a0f"}
 {"version":1,"method":"priority_clear","provider":"glm","expected_revision":5,"request_id":"9a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d"}
 ```
 
@@ -604,6 +605,21 @@ rules, with fresh pace evidence and a future binding-window reset. That is the
 `evaluated_at >= expires_at`, also after a restart. No background job deletes
 it: `priority_list` reports it as `expired` until it is replaced or cleared.
 
+**Model rules.** `priority_set` and `priority_clear` accept an optional
+`model`: a configured model id of the provider, exactly as `pace_snapshot` and
+`pace_capacity` name it. Without it the request addresses the provider rule, as
+before. With it, a set accepts only `"excluded":true` with `expiry` `day` or
+`forever` (no `multiplier`, no `until_reset`). A provider rule and any number
+of its model rules coexist; each is replaced and cleared on its own, and all
+share `priority_revision`, compare-and-set, `request_id` replay and the audit.
+
+A model exclusion blocks only that model's bindings, for every account of the
+provider: eligibility `blocked`, reason `owner_excluded`, a null effective score
+and the model rule's `priority_expires_at`. When the provider is excluded too,
+the binding stays blocked and `priority_expires_at` is the later of the two ends
+(null when either never expires). A provider factor keeps applying to the
+provider's other models.
+
 **Rule object** (in list, write results and audit):
 
 ```json
@@ -614,23 +630,28 @@ it: `priority_list` reports it as `expired` until it is replaced or cleared.
 
 `multiplier` is null for an exclusion. `set_at` is the server commit time, and
 `set_by_uid` the authenticated peer UID. `revision` is the priority revision
-the rule created. Times are Unix seconds.
+the rule created. Times are Unix seconds. A model rule also has
+`"model":"<id>"`; a provider rule has no such field. Write results and audit
+entries about a model rule carry `model` as well.
 
 **`priority_list`** is open to every connected reader:
 
 ```json
 {"version":1,"result":{"priority_revision":4,"evaluated_at":1796212900.0,
  "writes_enabled":true,"can_write":false,
- "providers":[{"provider":"claude","until_reset_at":1796245200.0},
-              {"provider":"glm","until_reset_at":null}],
+ "providers":[{"provider":"claude","until_reset_at":1796245200.0,"models":["opus","sonnet"]},
+              {"provider":"glm","until_reset_at":null,"models":["glm"]}],
  "rules":[{"provider":"glm","multiplier":2.0,"excluded":false,"expiry":"until_reset",
    "expires_at":1796572800.0,"reason":"burn before reset","set_at":1796212800.0,
-   "set_by_uid":1000,"revision":4,"status":"active"}]}}
+   "set_by_uid":1000,"revision":4,"status":"active"}],
+ "model_rules":[]}}
 ```
 
-`providers` lists configured providers in declaration order. `rules` lists
-every stored rule by provider with `status` `active` or `expired`, including a
-rule for a provider that was later removed from the configuration.
+`providers` lists configured providers in declaration order, each with its
+configured model ids in declaration order. `rules` lists every stored provider
+rule with `status` `active` or `expired`, including a rule for a provider that
+was later removed from the configuration. `model_rules` lists every stored model
+rule the same way, by provider and model.
 `writes_enabled` means the configuration names at least one writer. `can_write`
 means the calling peer is one of them.
 
@@ -663,7 +684,7 @@ not bind the `request_id`, so the retry may reuse it.
 Idempotency applies to applied writes. Repeating the same `request_id` from the
 same peer UID with the same payload returns the stored original result with
 `"replayed":true`, even when its `expected_revision` is now stale. The payload is
-`provider`, set fields and `expected_revision`. Nothing changes. The same
+`provider`, `model` when given, set fields and `expected_revision`. Nothing changes. The same
 `request_id` with another payload or UID returns `request_conflict`. A
 client whose reply was lost gets `outcome_unknown`. It must resend the same
 request, never a new `request_id` for the same intent. The CLI does this once
@@ -696,6 +717,8 @@ changed or deleted.
   or an audit `limit` outside 1–200.
 - `unknown_provider`: set for an unconfigured provider, or clear for a
   provider that is neither configured nor has a stored rule.
+- `unknown_model`: set for a model that is not configured for the provider, or
+  clear of a model that is neither configured nor has a stored rule.
 - `reset_unavailable`: `until_reset` without a fresh future reset.
 - `request_conflict`: the `request_id` was applied with another payload or UID.
 - `storage_error`: nothing was committed. `outcome_unknown` (client only):
@@ -718,7 +741,8 @@ agent-quota priority list  --socket /absolute/quota.sock --server-uid 990
 agent-quota priority set   --socket ... --server-uid 990 --provider glm --multiplier 2 \
   --expiry until_reset [--reason TEXT] [--expected-revision N] [--request-id UUID]
 agent-quota priority set   --socket ... --provider claude --excluded --expiry day
-agent-quota priority clear --socket ... --provider glm [--expected-revision N]
+agent-quota priority set   --socket ... --provider claude --model opus --excluded --expiry forever
+agent-quota priority clear --socket ... --provider glm [--model ID] [--expected-revision N]
 agent-quota priority audit --socket ... [--limit 50] [--before ID]
 ```
 
@@ -858,6 +882,49 @@ agent-quota plan set   --socket ... --server-uid 990 --account claude-acct --pri
 agent-quota plan clear --socket ... --account claude-acct [--expected-revision N]
 agent-quota plan audit --socket ... [--limit 50] [--before ID]
 ```
+
+## Display names
+
+The owner can give a subscription account a custom display name. `label_list`,
+`label_audit`, `label_set` and `label_clear` behave exactly like the
+[plan price](#plan-prices) methods: the same transport, account key, writer
+UIDs, compare-and-set, `request_id` replay, append-only audit, conflicts and
+errors, with their own `label_revision`. A label is presentation only: no
+ranking, admission, digest or identity uses it, and it never appears in text
+delivered to agents.
+
+```json
+{"version":1,"method":"label_list"}
+{"version":1,"method":"label_audit","limit":50,"before":12}
+{"version":1,"method":"label_set","account":"glm-1","label":"My GLM","expected_revision":2,"request_id":"0b6f1f0e-8d0a-4c55-9d0e-2f3b6a7c8d9e"}
+{"version":1,"method":"label_clear","account":"glm-1","expected_revision":3,"request_id":"5d0c8a7e-1f2b-4c3d-8e4f-5a6b7c8d9e0f"}
+```
+
+`label` is trimmed and must then be 1 to 64 UTF-8 bytes without control or
+bidirectional formatting characters.
+
+**Label object:**
+
+```json
+{"account":"glm-1","label":"My GLM","set_at":1796212800.0,"set_by_uid":1000,"revision":3}
+```
+
+**`label_list`** result:
+
+```json
+{"version":1,"result":{"label_revision":3,"evaluated_at":1796212900.0,"writes_enabled":true,
+ "can_write":true,
+ "accounts":[{"account":"glm-1","label":{"account":"glm-1","...":"label object"}}],
+ "labels":[{"account":"glm-1","...":"label object"}]}}
+```
+
+An account without a label has `"label":null`. Write results carry `label` and
+`label_revision` where plan results carry `plan` and `plan_revision`; audit
+entries carry `old` and `new` label objects. Each account of `snapshot` and
+`pace_snapshot` has `label`, a plain string or null, next to `plan`.
+
+The CLI commands are `agent-quota label list|set|clear|audit`, shaped like the
+`plan` commands with `--label TEXT` as the value.
 
 ## Reset-credit redemption
 

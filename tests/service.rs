@@ -1625,8 +1625,13 @@ async fn hook_bridge_pull_enforces_default_cap_on_long_multibyte_block() {
 
 /// Runs the real `priority` CLI against the test service and returns its exit code and JSON.
 async fn priority_cli(socket: &Path, args: &[&str]) -> (i32, Value, String) {
+    owner_cli("priority", socket, args).await
+}
+
+/// Runs one owner settings CLI group and returns its exit code and JSON.
+async fn owner_cli(group: &str, socket: &Path, args: &[&str]) -> (i32, Value, String) {
     let output = Command::new(binary())
-        .arg("priority")
+        .arg(group)
         .arg(args[0])
         .arg("--socket")
         .arg(socket)
@@ -1815,7 +1820,7 @@ writer_uids = [{uid}]
     assert_eq!(list["can_write"], true);
     assert_eq!(
         list["providers"],
-        json!([{"provider":"codex","until_reset_at":null}])
+        json!([{"provider":"codex","until_reset_at":null,"models":["model-a"]}])
     );
     // No fresh reset: `until_reset` cannot be captured.
     let (code, _, stderr) = priority_cli(
@@ -1906,5 +1911,32 @@ writer_uids = [{uid}]
     assert_eq!(older["entries"][0]["action"], "set");
     assert_eq!(older["entries"][0]["new"]["excluded"], true);
     assert_eq!(older["next_before"], Value::Null);
+    // Model rules and labels through the real CLI.
+    let model = ["--provider", "codex", "--model", "model-a"];
+    let (code, set, _) = priority_cli(
+        &socket,
+        &[&["set"], &model[..], &["--excluded", "--expiry", "day"]].concat(),
+    )
+    .await;
+    assert_eq!(code, 0, "{set}");
+    assert_eq!(set["rule"]["model"], "model-a");
+    let (code, cleared, _) = priority_cli(&socket, &[&["clear"], &model[..]].concat()).await;
+    assert_eq!(code, 0);
+    assert_eq!(cleared["previous"]["model"], "model-a");
+    let (code, set, _) = owner_cli(
+        "label",
+        &socket,
+        &["set", "--account", "fixture", "--label", "Mine"],
+    )
+    .await;
+    assert_eq!(code, 0, "{set}");
+    assert_eq!(set["label"]["label"], "Mine");
+    let (_, list, _) = owner_cli("label", &socket, &["list"]).await;
+    assert_eq!(list["label_revision"], 1);
+    let (code, cleared, _) = owner_cli("label", &socket, &["clear", "--account", "fixture"]).await;
+    assert_eq!(code, 0);
+    assert_eq!(cleared["label"], Value::Null);
+    let (_, audit, _) = owner_cli("label", &socket, &["audit"]).await;
+    assert_eq!(audit["entries"].as_array().unwrap().len(), 2);
     stop(&mut child).await;
 }

@@ -5,7 +5,9 @@
 //! window. The newest sample needed by each durable latch survives retention.
 
 use crate::forecast::{Key, Sample};
+use crate::label::SetLabel;
 use crate::pace::{self, Anchor, PaceState};
+use crate::plan::SetPlan;
 use crate::quota::{
     AccountId, AccountIdentity, CreditBalance, NormalizedQuotaSnapshot, PhysicalQuotaKey,
     QuotaError, QuotaModelObservation, QuotaWindow, ResetCreditSnapshot, ResetCredits,
@@ -13,9 +15,9 @@ use crate::quota::{
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
 mod failure;
-mod plan;
 mod priority;
 mod redeem;
+mod setting;
 pub use failure::ProbeFailure;
 pub use priority::PriorityError;
 #[cfg(test)]
@@ -340,7 +342,8 @@ impl QuotaStore {
         Self::failure_schema(&tx)?;
         Self::redeem_schema(&tx)?;
         Self::priority_schema(&tx)?;
-        Self::plan_schema(&tx)?;
+        Self::setting_schema::<SetPlan>(&tx)?;
+        Self::setting_schema::<SetLabel>(&tx)?;
         tx.commit()?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         Ok(Self { conn })
@@ -1619,6 +1622,120 @@ mod tests {
         let view = store.read_account(&account)?;
         assert_eq!(view.windows[0].observed_at, None);
         assert_eq!(view.windows[0].valid_until, None);
+        Ok(())
+    }
+
+    /// A database as version 0.5.9 wrote it keeps its rules, plans, audits and
+    /// replays through the migration; a failed migration changes nothing.
+    #[test]
+    fn migrates_a_database_without_model_rules_and_labels()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = private_dir()?;
+        let path = dir.path().join("quota.sqlite");
+        let priority_change = crate::priority::Change {
+            provider: "claude".into(),
+            model: None,
+            set: Some(crate::priority::set_rule(
+                Some(2.0),
+                None,
+                Some("forever"),
+                None,
+            )?),
+            expected_revision: 0,
+            request_id: "11111111-1111-4111-8111-111111111111".into(),
+        };
+        let plan_change = crate::setting::Change {
+            account: "acct".into(),
+            set: Some(crate::plan::set_plan(20.0, Some("month"), None)?),
+            expected_revision: 0,
+            request_id: "22222222-2222-4222-8222-222222222222".into(),
+        };
+        let failed = |_| "write failed";
+        let (priority_result, plan_result, rules, plans) = {
+            let mut store = QuotaStore::open(&path)?;
+            let priority = store
+                .priority_write(&priority_change, None, 1000, 5.0)
+                .map_err(failed)?;
+            let plan = store
+                .setting_write(&plan_change, 1000, 5.0)
+                .map_err(failed)?;
+            // Undo everything this version added, leaving the 0.5.9 layout.
+            store.conn.execute_batch(
+                "DROP TABLE quota_priority_model_rules; DROP TABLE quota_labels;\
+                 DROP TABLE quota_label_audit;\
+                 ALTER TABLE quota_priority_audit DROP COLUMN model;",
+            )?;
+            let rules = store.priority_rules().map(|(_, rules)| rules);
+            assert!(rules.is_err(), "the old layout has no model rules");
+            let rule: String =
+                store
+                    .conn
+                    .query_row("SELECT rule_json FROM quota_priority_rules", [], |row| {
+                        row.get(0)
+                    })?;
+            let plans = store.settings::<SetPlan>().map_err(failed)?;
+            (priority, plan, rule, plans)
+        };
+
+        // Block the last schema step: the whole migration rolls back.
+        Connection::open(&path)?
+            .execute_batch("CREATE INDEX quota_label_audit ON quota_plans(account);")?;
+        assert!(QuotaStore::open(&path).is_err());
+        {
+            let conn = Connection::open(&path)?;
+            let added: i64 = conn.query_row(
+                "SELECT (SELECT count(*) FROM pragma_table_info('quota_priority_audit') WHERE name='model')\
+                 + (SELECT count(*) FROM sqlite_schema WHERE name='quota_priority_model_rules')",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(added, 0);
+            let audits: i64 =
+                conn.query_row("SELECT count(*) FROM quota_priority_audit", [], |row| {
+                    row.get(0)
+                })?;
+            assert_eq!(audits, 1);
+            conn.execute_batch("DROP INDEX quota_label_audit;")?;
+        }
+
+        for _ in 0..2 {
+            let mut store = QuotaStore::open(&path)?;
+            let (revision, migrated) = store.priority_rules().map_err(failed)?;
+            assert_eq!(revision, 1);
+            assert_eq!(migrated.len(), 1);
+            assert_eq!(serde_json::to_string(&migrated[0])?, rules);
+            assert_eq!(store.settings::<SetPlan>().map_err(failed)?, plans);
+            let audit = store.priority_audit(None, 10).map_err(failed)?;
+            assert_eq!(audit.len(), 1);
+            assert_eq!(audit[0].model, None);
+            assert_eq!(
+                store
+                    .setting_audit::<SetPlan>(None, 10)
+                    .map_err(failed)?
+                    .len(),
+                1
+            );
+            for (mut replayed, original) in [
+                (
+                    store
+                        .priority_replay(&priority_change, 1000)
+                        .map_err(failed)?
+                        .ok_or("no priority replay")?,
+                    &priority_result,
+                ),
+                (
+                    store
+                        .setting_replay(&plan_change, 1000)
+                        .map_err(failed)?
+                        .ok_or("no plan replay")?,
+                    &plan_result,
+                ),
+            ] {
+                assert_eq!(replayed["replayed"], true);
+                replayed["replayed"] = serde_json::Value::Bool(false);
+                assert_eq!(&replayed, original);
+            }
+        }
         Ok(())
     }
 
