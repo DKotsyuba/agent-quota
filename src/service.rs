@@ -6,7 +6,7 @@ use crate::{
     config::{ExecutionMode, LimitsSource, QuotaConfig, Settings, SourceConfig},
     credentials, delegated,
     forecast::{self, Forecast, Key, RateEvidence, Sample, WindowExplanation},
-    pace,
+    label, pace,
     pace_view::{self, BindingView, PaceAccountView, PaceWindowView, ProbeFailureView},
     plan, priority,
     quota::{
@@ -14,6 +14,7 @@ use crate::{
         normalize_collector_output,
     },
     redeem, refresh,
+    setting::{self, AccountSetting},
     store::{
         AccountQuotaHistory, ExhaustionLatch, PriorityError, QuotaStore, RedeemError, StoreError,
         StoredWindow,
@@ -677,6 +678,13 @@ impl Engine {
             .priority_rules()
             .map_err(priority_error)?;
         let writers = &settings.config.priority.writer_uids;
+        let listed = |model_rules: bool| -> Vec<Value> {
+            rules
+                .iter()
+                .filter(|rule| rule.model.is_some() == model_rules)
+                .map(|rule| rule.listed(at))
+                .collect()
+        };
         Ok(json!({
             "priority_revision": revision,
             "evaluated_at": at,
@@ -685,8 +693,10 @@ impl Engine {
             "providers": providers.iter().map(|provider| json!({
                 "provider": provider,
                 "until_reset_at": resets.get(*provider),
+                "models": configured_models(&settings.config, provider),
             })).collect::<Vec<_>>(),
-            "rules": rules.iter().map(|rule| rule.listed(at)).collect::<Vec<_>>(),
+            "rules": listed(false),
+            "model_rules": listed(true),
         }))
     }
 
@@ -746,6 +756,10 @@ impl Engine {
             .sources
             .iter()
             .any(|source| source.provider == change.provider && !source.observe_only);
+        let configured_model = change.model.as_deref().is_some_and(|model| {
+            configured_models(&settings.config, &change.provider).contains(&model)
+        });
+        let unknown_model = change.model.is_some() && !configured_model;
         if let Some(result) = self
             .store
             .lock()
@@ -757,6 +771,7 @@ impl Engine {
         }
         let expires_at = match change.set.as_ref().map(|set| set.expiry) {
             _ if !configured && change.set.is_some() => return Err("unknown_provider"),
+            _ if unknown_model && change.set.is_some() => return Err("unknown_model"),
             None | Some(priority::Expiry::Forever) => None,
             Some(priority::Expiry::Day) => Some(at + priority::DAY_SECONDS),
             Some(priority::Expiry::UntilReset) => Some(
@@ -767,24 +782,34 @@ impl Engine {
             ),
         };
         let mut store = self.store.lock().map_err(|_| "internal_error")?;
-        if !configured
-            && !store
-                .priority_rules()
-                .map_err(priority_error)?
-                .1
-                .iter()
-                .any(|rule| rule.provider == change.provider)
-        {
-            return Err("unknown_provider");
+        // A clear also removes a rule of a provider or model no longer configured.
+        // A provider-level clear looks only at provider rules.
+        if !configured || unknown_model {
+            let rules = store.priority_rules().map_err(priority_error)?.1;
+            let mut stored = rules.iter().filter(|rule| rule.provider == change.provider);
+            if !configured
+                && !stored
+                    .clone()
+                    .any(|rule| change.model.is_some() || rule.model.is_none())
+            {
+                return Err("unknown_provider");
+            }
+            if unknown_model && !stored.any(|rule| rule.model == change.model) {
+                return Err("unknown_model");
+            }
         }
         let result = store
             .priority_write(&change, expires_at, actor, at)
             .map_err(priority_error)?;
         if result["status"] == "applied" && result["replayed"] == false {
             eprintln!(
-                "quota priority: revision {} provider {} {} by uid {actor}",
+                "quota priority: revision {} provider {}{} {} by uid {actor}",
                 result["priority_revision"],
                 change.provider,
+                change
+                    .model
+                    .as_ref()
+                    .map_or_else(String::new, |model| format!(" model {model}")),
                 if change.set.is_some() { "set" } else { "clear" },
             );
         }
@@ -828,15 +853,16 @@ impl Engine {
         }))
     }
 
-    /// Lists the plan revision, every configured account with its plan, and every
-    /// stored plan, including one of an account removed from the configuration.
-    pub(crate) fn plan_list(&self, peer: Option<u32>) -> Result<Value, &'static str> {
+    /// Lists the revision of one kind of account setting, every configured account
+    /// with its record, and every stored record, including one of an account
+    /// removed from the configuration.
+    fn setting_list<S: AccountSetting>(&self, peer: Option<u32>) -> Result<Value, &'static str> {
         let settings = self.current_settings()?;
-        let (revision, plans) = self
+        let (revision, records) = self
             .store
             .lock()
             .map_err(|_| "internal_error")?
-            .plans()
+            .settings::<S>()
             .map_err(priority_error)?;
         let writers = &settings.config.priority.writer_uids;
         let mut accounts: Vec<&str> = Vec::new();
@@ -845,31 +871,49 @@ impl Engine {
                 accounts.push(source.account.as_str());
             }
         }
-        Ok(json!({
-            "plan_revision": revision,
+        let accounts: Vec<Value> = accounts
+            .iter()
+            .map(|account| {
+                let mut row = json!({"account":account});
+                row[S::KIND] = json!(records.iter().find(|record| S::account(record) == *account));
+                row
+            })
+            .collect();
+        let mut value = json!({
             "writes_enabled": !writers.is_empty(),
             "can_write": peer.is_some_and(|uid| writers.contains(&uid)),
-            "accounts": accounts.iter().map(|account| json!({
-                "account": account,
-                "plan": plans.iter().find(|plan| plan.account == *account),
-            })).collect::<Vec<_>>(),
-            "plans": plans,
-        }))
+            "accounts": accounts,
+        });
+        value[format!("{}_revision", S::KIND)] = json!(revision);
+        value[format!("{}s", S::KIND)] = json!(records);
+        Ok(value)
     }
 
-    /// Applies one authorized `plan_set` or `plan_clear` under compare-and-set.
-    pub(crate) fn plan_change(
+    /// Lists plan prices (`plan_list`).
+    pub(crate) fn plan_list(&self, peer: Option<u32>) -> Result<Value, &'static str> {
+        self.setting_list::<plan::SetPlan>(peer)
+    }
+
+    /// Lists display names (`label_list`), with the evaluation time.
+    pub(crate) fn label_list(&self, peer: Option<u32>) -> Result<Value, &'static str> {
+        let mut value = self.setting_list::<label::SetLabel>(peer)?;
+        value["evaluated_at"] = json!(now());
+        Ok(value)
+    }
+
+    /// Applies one authorized plan or label set or clear under compare-and-set.
+    pub(crate) fn setting_change<S: AccountSetting>(
         &self,
-        change: plan::Change,
+        change: setting::Change<S>,
         peer: Option<u32>,
     ) -> Result<Value, &'static str> {
-        self.plan_change_at(change, peer, now())
+        self.setting_change_at(change, peer, now())
     }
 
-    /// Applies a plan write at one server clock.
-    fn plan_change_at(
+    /// Applies an account setting write at one server clock.
+    fn setting_change_at<S: AccountSetting>(
         &self,
-        change: plan::Change,
+        change: setting::Change<S>,
         peer: Option<u32>,
         at: f64,
     ) -> Result<Value, &'static str> {
@@ -882,7 +926,10 @@ impl Engine {
             .filter(|uid| writers.contains(uid))
             .ok_or("unauthorized")?;
         let mut store = self.store.lock().map_err(|_| "internal_error")?;
-        if let Some(result) = store.plan_replay(&change, actor).map_err(priority_error)? {
+        if let Some(result) = store
+            .setting_replay(&change, actor)
+            .map_err(priority_error)?
+        {
             return Ok(result);
         }
         if !settings
@@ -894,43 +941,45 @@ impl Engine {
             return Err("unknown_account");
         }
         let result = store
-            .plan_write(&change, actor, at)
+            .setting_write(&change, actor, at)
             .map_err(priority_error)?;
         if result["status"] == "applied" && result["replayed"] == false {
             eprintln!(
-                "quota plan: revision {} account {} {} by uid {actor}",
-                result["plan_revision"],
+                "quota {kind}: revision {} account {} {} by uid {actor}",
+                result[format!("{}_revision", S::KIND)],
                 change.account,
                 if change.set.is_some() { "set" } else { "clear" },
+                kind = S::KIND,
             );
         }
         Ok(result)
     }
 
-    /// Reads one page of the plan audit, newest first.
-    pub(crate) fn plan_audit(
+    /// Reads one page of a plan or label audit, newest first.
+    pub(crate) fn setting_audit<S: AccountSetting>(
         &self,
         limit: Option<u32>,
         before: Option<i64>,
     ) -> Result<Value, &'static str> {
-        let limit = limit.map_or(plan::AUDIT_DEFAULT_LIMIT, |limit| limit as usize);
-        if limit == 0 || limit > plan::AUDIT_MAX_LIMIT || before.is_some_and(|id| id < 1) {
+        let limit = limit.map_or(setting::AUDIT_DEFAULT_LIMIT, |limit| limit as usize);
+        if limit == 0 || limit > setting::AUDIT_MAX_LIMIT || before.is_some_and(|id| id < 1) {
             return Err("invalid_request");
         }
         let store = self.store.lock().map_err(|_| "internal_error")?;
-        let (revision, _) = store.plans().map_err(priority_error)?;
+        let (revision, _) = store.settings::<S>().map_err(priority_error)?;
         let mut entries = store
-            .plan_audit(before, limit + 1)
+            .setting_audit::<S>(before, limit + 1)
             .map_err(priority_error)?;
         let more = entries.len() > limit;
         entries.truncate(limit);
         let next_before = more.then(|| entries.last().map(|entry| entry.id)).flatten();
-        Ok(json!({
-            "plan_revision": revision,
+        let mut value = json!({
             "evaluated_at": now(),
             "entries": entries,
             "next_before": next_before,
-        }))
+        });
+        value[format!("{}_revision", S::KIND)] = json!(revision);
+        Ok(value)
     }
 
     /// Runs collections without overlap until shutdown, preserving the configured cadence.
@@ -2705,8 +2754,9 @@ instance = "fixture-instance"
         let list = engine.priority_list_at(Some(OWNER), PACE_NOW).unwrap();
         assert_eq!(
             list["providers"],
-            json!([{"provider":"claude","until_reset_at":PACE_NOW + 9.0 * 3600.0},
-                {"provider":"opencode-go","until_reset_at":reset}])
+            json!([{"provider":"claude","until_reset_at":PACE_NOW + 9.0 * 3600.0,
+                    "models":["opus","sonnet","fable"]},
+                {"provider":"opencode-go","until_reset_at":reset,"models":["kimi"]}])
         );
         let excluded = engine
             .priority_change_at(
@@ -2966,7 +3016,7 @@ instance = "fixture-instance"
         set: Option<(f64, &str, Option<&str>)>,
         expected: u64,
         id: &str,
-    ) -> plan::Change {
+    ) -> setting::Change<plan::SetPlan> {
         plan_change(&plan_request(account, set, expected, id)).unwrap()
     }
 
@@ -3004,13 +3054,13 @@ instance = "fixture-instance"
         let set = || plan_write("claude-acct", Some((20.0, "month", None)), 0, ID1);
         let (_root, engine) = priority_engine("");
         assert_eq!(
-            engine.plan_change_at(set(), Some(OWNER), PACE_NOW),
+            engine.setting_change_at(set(), Some(OWNER), PACE_NOW),
             Err("priority_writes_disabled")
         );
         let (_root, engine) = priority_engine("[1000]");
         for peer in [None, Some(OWNER + 1)] {
             assert_eq!(
-                engine.plan_change_at(set(), peer, PACE_NOW),
+                engine.setting_change_at(set(), peer, PACE_NOW),
                 Err("unauthorized")
             );
         }
@@ -3029,7 +3079,7 @@ instance = "fixture-instance"
         // Priority writers alone do not make an unconfigured account a plan target.
         for set in [Some((20.0, "month", None)), None] {
             assert_eq!(
-                engine.plan_change_at(
+                engine.setting_change_at(
                     plan_write("missing-acct", set, 0, ID1),
                     Some(OWNER),
                     PACE_NOW
@@ -3407,7 +3457,7 @@ instance = "fixture-instance"
         let (_root, engine) = priority_engine("[1000, 1001]");
         let set = plan_write("claude-acct", Some((20.0, "month", Some(" Max "))), 0, ID1);
         let first = engine
-            .plan_change_at(set.clone(), Some(OWNER), PACE_NOW)
+            .setting_change_at(set.clone(), Some(OWNER), PACE_NOW)
             .unwrap();
         assert_eq!(first["status"], "applied");
         assert_eq!(first["audit_id"], 1);
@@ -3446,7 +3496,7 @@ instance = "fixture-instance"
 
         // A stale revision is refused with the current plan and is not recorded.
         let stale = engine
-            .plan_change_at(
+            .setting_change_at(
                 plan_write("claude-acct", Some((30.0, "month", None)), 0, ID2),
                 Some(OWNER),
                 PACE_NOW,
@@ -3461,13 +3511,13 @@ instance = "fixture-instance"
         replayed["replayed"] = json!(true);
         assert_eq!(
             engine
-                .plan_change_at(set.clone(), Some(OWNER), PACE_NOW + 10.0)
+                .setting_change_at(set.clone(), Some(OWNER), PACE_NOW + 10.0)
                 .unwrap(),
             replayed
         );
         // Another payload or actor for the id conflicts.
         assert_eq!(
-            engine.plan_change_at(
+            engine.setting_change_at(
                 plan_write("claude-acct", Some((25.0, "month", None)), 0, ID1),
                 Some(OWNER),
                 PACE_NOW
@@ -3475,7 +3525,7 @@ instance = "fixture-instance"
             Err("request_conflict")
         );
         assert_eq!(
-            engine.plan_change_at(set, Some(OWNER + 1), PACE_NOW),
+            engine.setting_change_at(set, Some(OWNER + 1), PACE_NOW),
             Err("request_conflict")
         );
         let list = engine.plan_list(Some(OWNER)).unwrap();
@@ -3486,7 +3536,7 @@ instance = "fixture-instance"
         );
 
         let cleared = engine
-            .plan_change_at(
+            .setting_change_at(
                 plan_write("claude-acct", None, 1, ID2),
                 Some(OWNER + 1),
                 PACE_NOW,
@@ -3505,7 +3555,9 @@ instance = "fixture-instance"
             .is_none()
         );
 
-        let page = engine.plan_audit(Some(1), None).unwrap();
+        let page = engine
+            .setting_audit::<plan::SetPlan>(Some(1), None)
+            .unwrap();
         assert_eq!(page["plan_revision"], 2);
         let entries = page["entries"].as_array().unwrap();
         assert_eq!(entries.len(), 1);
@@ -3517,14 +3569,19 @@ instance = "fixture-instance"
         assert_eq!(entries[0]["new"], Value::Null);
         assert_eq!(entries[0]["request_id"], ID2);
         let before = page["next_before"].as_i64().unwrap();
-        let rest = engine.plan_audit(Some(1), Some(before)).unwrap();
+        let rest = engine
+            .setting_audit::<plan::SetPlan>(Some(1), Some(before))
+            .unwrap();
         let entries = rest["entries"].as_array().unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0]["action"], "set");
         assert_eq!(entries[0]["actor_uid"], OWNER);
         assert_eq!(entries[0]["at"], PACE_NOW);
         assert_eq!(rest["next_before"], Value::Null);
-        assert_eq!(engine.plan_audit(Some(201), None), Err("invalid_request"));
+        assert_eq!(
+            engine.setting_audit::<plan::SetPlan>(Some(201), None),
+            Err("invalid_request")
+        );
         // The priority rules and their revision are untouched.
         let priority = engine.priority_list_at(Some(OWNER), PACE_NOW).unwrap();
         assert_eq!(priority["priority_revision"], 0);
@@ -3536,7 +3593,7 @@ instance = "fixture-instance"
     fn plan_is_published_for_an_observe_only_account() {
         let (_root, engine) = observe_engine("claude");
         engine
-            .plan_change_at(
+            .setting_change_at(
                 plan_write("claude-owner-acct", Some((200.0, "month", None)), 0, ID1),
                 Some(OWNER),
                 PACE_NOW,
@@ -3557,6 +3614,436 @@ instance = "fixture-instance"
         }
         assert_eq!(
             engine.pace_capacity_at(None, PACE_NOW).unwrap()["priority_revision"],
+            0
+        );
+    }
+
+    /// Builds a model-rule write as the IPC layer would; `set` is the expiry of
+    /// an exclusion.
+    fn model_change(
+        provider: &str,
+        model: &str,
+        set: Option<&str>,
+        expected: u64,
+        id: &str,
+    ) -> priority::Change {
+        let mut request = crate::ipc::Request {
+            version: 1,
+            method: if set.is_some() {
+                "priority_set"
+            } else {
+                "priority_clear"
+            }
+            .into(),
+            provider: Some(provider.into()),
+            model: Some(model.into()),
+            expected_revision: Some(expected),
+            request_id: Some(id.into()),
+            ..Default::default()
+        };
+        if let Some(expiry) = set {
+            request.excluded = Some(true);
+            request.expiry = Some(expiry.into());
+        }
+        priority_change(&request).unwrap()
+    }
+
+    /// The capacity entry of one provider's model.
+    fn model_of<'a>(capacity: &'a Value, provider: &str, model: &str) -> &'a Value {
+        capacity["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["provider"] == provider)
+            .unwrap()["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["model"] == model)
+            .unwrap()
+    }
+
+    /// A model exclusion blocks only that model, in both pace reads and the
+    /// hook, is listed apart from provider rules and ends with its expiry.
+    #[test]
+    fn model_exclusion_blocks_only_its_model_and_expires() {
+        let (_root, engine) = priority_engine("[1000]");
+        let before = engine.pace_capacity_at(None, PACE_NOW).unwrap();
+        let hook = |capacity: &Value| {
+            crate::pace_view::hook_block(capacity.clone(), crate::capacity::HOOK_DEFAULT_CHARS)
+                .unwrap()
+                .unwrap()
+        };
+        let applied = engine
+            .priority_change_at(
+                model_change("claude", "sonnet", Some("day"), 0, ID1),
+                Some(OWNER),
+                PACE_NOW,
+            )
+            .unwrap();
+        assert_eq!(applied["model"], "sonnet");
+        assert_eq!(applied["rule"]["model"], "sonnet");
+        assert_eq!(applied["rule"]["expires_at"], PACE_NOW + 86_400.0);
+
+        let after = engine.pace_capacity_at(None, PACE_NOW).unwrap();
+        let sonnet = model_of(&after, "claude", "sonnet");
+        assert_eq!(sonnet["eligibility"], "blocked");
+        assert_eq!(sonnet["reason_code"], "owner_excluded");
+        assert_eq!(sonnet["effective_score"], Value::Null);
+        assert_eq!(sonnet["priority_expires_at"], PACE_NOW + 86_400.0);
+        for (provider, model) in [
+            ("claude", "opus"),
+            ("claude", "fable"),
+            ("opencode-go", "kimi"),
+        ] {
+            assert_eq!(
+                model_of(&after, provider, model),
+                model_of(&before, provider, model)
+            );
+        }
+        let snapshot = engine.pace_snapshot_at(&[], None, PACE_NOW).unwrap();
+        assert_eq!(
+            pace_binding_of(&snapshot, "sonnet")["reason_code"],
+            "owner_excluded"
+        );
+        assert_ne!(
+            pace_binding_of(&snapshot, "opus")["reason_code"],
+            "owner_excluded"
+        );
+        assert!(hook(&after).text.contains("excluded by owner"));
+        assert_ne!(hook(&after).digest, hook(&before).digest);
+
+        let list = engine.priority_list_at(Some(OWNER), PACE_NOW).unwrap();
+        assert_eq!(list["rules"], json!([]));
+        assert_eq!(list["model_rules"][0]["model"], "sonnet");
+        assert_eq!(list["model_rules"][0]["status"], "active");
+        assert_eq!(
+            list["providers"][0]["models"],
+            json!(["opus", "sonnet", "fable"])
+        );
+
+        let later = PACE_NOW + 86_400.0;
+        let expired = engine.pace_capacity_at(None, later).unwrap();
+        let sonnet = model_of(&expired, "claude", "sonnet");
+        assert_ne!(sonnet["reason_code"], "owner_excluded");
+        assert_eq!(sonnet["priority_expires_at"], Value::Null);
+        let list = engine.priority_list_at(Some(OWNER), later).unwrap();
+        assert_eq!(list["model_rules"][0]["status"], "expired");
+
+        // Stale evidence does not lift an exclusion.
+        engine
+            .priority_change_at(
+                model_change("claude", "sonnet", Some("forever"), 1, ID2),
+                Some(OWNER),
+                later,
+            )
+            .unwrap();
+        let stale = engine.pace_capacity_at(None, later).unwrap();
+        let sonnet = model_of(&stale, "claude", "sonnet");
+        assert_eq!(sonnet["reason_code"], "owner_excluded");
+        assert_eq!(sonnet["eligibility"], "blocked");
+    }
+
+    /// A provider rule and a model rule coexist: two exclusions end with the
+    /// later one, and a factor keeps applying to the other models only.
+    #[test]
+    fn provider_and_model_rules_combine() {
+        let (_root, engine) = priority_engine("[1000]");
+        let write = |change: priority::Change, at: f64| {
+            let result = engine.priority_change_at(change, Some(OWNER), at).unwrap();
+            assert_eq!(result["status"], "applied");
+        };
+        let expiry = |model: &str| {
+            let capacity = engine.pace_capacity_at(None, PACE_NOW + 20.0).unwrap();
+            let entry = model_of(&capacity, "claude", model).clone();
+            assert_eq!(entry["reason_code"], "owner_excluded");
+            entry["priority_expires_at"].clone()
+        };
+        let day = PACE_NOW + 86_400.0;
+        write(
+            change("claude", Some((None, Some(true), "day")), 0, ID1),
+            PACE_NOW,
+        );
+        write(
+            model_change("claude", "sonnet", Some("forever"), 1, ID2),
+            PACE_NOW,
+        );
+        assert_eq!(expiry("sonnet"), Value::Null);
+        assert_eq!(expiry("opus"), day);
+
+        write(
+            model_change("claude", "sonnet", Some("day"), 2, ID3),
+            PACE_NOW + 10.0,
+        );
+        assert_eq!(expiry("sonnet"), day + 10.0);
+        // The provider's end is the later one.
+        write(
+            change("claude", Some((None, Some(true), "day")), 3, ID4),
+            PACE_NOW + 20.0,
+        );
+        assert_eq!(expiry("sonnet"), day + 20.0);
+        write(
+            change(
+                "claude",
+                Some((None, Some(true), "forever")),
+                4,
+                "55555555-5555-4555-8555-555555555555",
+            ),
+            PACE_NOW + 20.0,
+        );
+        assert_eq!(expiry("sonnet"), Value::Null);
+
+        write(
+            change(
+                "claude",
+                Some((Some(2.0), None, "forever")),
+                5,
+                "66666666-6666-4666-8666-666666666666",
+            ),
+            PACE_NOW + 20.0,
+        );
+        let capacity = engine.pace_capacity_at(None, PACE_NOW + 20.0).unwrap();
+        assert_eq!(
+            model_of(&capacity, "claude", "opus")["effective_multiplier"],
+            2.0
+        );
+        let sonnet = model_of(&capacity, "claude", "sonnet");
+        assert_eq!(sonnet["reason_code"], "owner_excluded");
+        assert_eq!(sonnet["priority_expires_at"], day + 10.0);
+    }
+
+    /// Model rules are validated, share the revision, replay and audit, and
+    /// leave provider writes exactly as before.
+    #[test]
+    fn model_rule_writes_are_validated_replayed_and_audited() {
+        let (_root, engine) = priority_engine("[1000]");
+        let request = |multiplier: Option<f64>, expiry: &str| crate::ipc::Request {
+            version: 1,
+            method: "priority_set".into(),
+            provider: Some("claude".into()),
+            model: Some("opus".into()),
+            multiplier,
+            excluded: multiplier.is_none().then_some(true),
+            expiry: Some(expiry.into()),
+            expected_revision: Some(0),
+            request_id: Some(ID1.into()),
+            ..Default::default()
+        };
+        for bad in [request(Some(2.0), "day"), request(None, "until_reset")] {
+            assert_eq!(priority_change(&bad), Err("invalid_request"));
+        }
+        let write =
+            |change: priority::Change| engine.priority_change_at(change, Some(OWNER), PACE_NOW);
+        for (provider, model, set, error) in [
+            ("claude", "nope", Some("day"), "unknown_model"),
+            ("claude", "nope", None, "unknown_model"),
+            ("claude", "kimi", Some("day"), "unknown_model"),
+            ("nope", "opus", Some("day"), "unknown_provider"),
+            ("nope", "opus", None, "unknown_provider"),
+        ] {
+            assert_eq!(
+                write(model_change(provider, model, set, 0, ID1)),
+                Err(error),
+                "{provider} {model} {set:?}"
+            );
+        }
+
+        let plain = change("claude", Some((Some(2.0), None, "day")), 0, ID1);
+        assert_eq!(
+            plain.payload(),
+            r#"{"expected_revision":0,"provider":"claude","set":{"excluded":false,"expiry":"day","multiplier":2.0,"reason":null},"#
+                .trim_end_matches(',')
+                .to_owned()
+                + "}"
+        );
+        let first = write(plain).unwrap();
+        assert!(first.get("model").is_none() && first["rule"].get("model").is_none());
+
+        let set = model_change("claude", "opus", Some("forever"), 1, ID2);
+        let applied = write(set.clone()).unwrap();
+        assert_eq!(applied["priority_revision"], 2);
+        assert_eq!(write(set).unwrap()["replayed"], true);
+        assert_eq!(
+            write(model_change("claude", "fable", Some("forever"), 2, ID2)),
+            Err("request_conflict")
+        );
+        let stale = write(model_change("claude", "opus", None, 0, ID3)).unwrap();
+        assert_eq!(stale["status"], "conflict");
+        assert_eq!(stale["model"], "opus");
+        assert_eq!(stale["rule"]["model"], "opus");
+        let cleared = write(model_change("claude", "opus", None, 2, ID3)).unwrap();
+        assert_eq!(cleared["previous"]["model"], "opus");
+        assert_eq!(cleared["rule"], Value::Null);
+        // A clear without a stored rule is recorded with its model.
+        write(model_change("claude", "fable", None, 3, ID4)).unwrap();
+
+        let audit = engine.priority_audit_at(None, None, PACE_NOW).unwrap();
+        let models: Vec<Option<&str>> = audit["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry.get("model").and_then(Value::as_str))
+            .collect();
+        assert_eq!(models, [Some("fable"), Some("opus"), Some("opus"), None]);
+        let list = engine.priority_list_at(Some(OWNER), PACE_NOW).unwrap();
+        assert_eq!(list["rules"][0]["multiplier"], 2.0);
+        assert_eq!(list["model_rules"], json!([]));
+
+        // A stored rule of a model no longer configured can still be cleared.
+        engine
+            .store
+            .lock()
+            .unwrap()
+            .priority_write(
+                &priority::Change {
+                    provider: "claude".into(),
+                    model: Some("retired".into()),
+                    set: Some(priority::set_rule(None, Some(true), Some("forever"), None).unwrap()),
+                    expected_revision: 4,
+                    request_id: "55555555-5555-4555-8555-555555555555".into(),
+                },
+                None,
+                OWNER,
+                PACE_NOW,
+            )
+            .unwrap();
+        let gone = write(model_change(
+            "claude",
+            "retired",
+            None,
+            5,
+            "66666666-6666-4666-8666-666666666666",
+        ))
+        .unwrap();
+        assert_eq!(gone["status"], "applied");
+    }
+
+    /// Builds a `label_set` or `label_clear` request.
+    fn label_request(
+        account: &str,
+        label: Option<&str>,
+        expected: u64,
+        id: &str,
+    ) -> crate::ipc::Request {
+        crate::ipc::Request {
+            version: 1,
+            method: if label.is_some() {
+                "label_set"
+            } else {
+                "label_clear"
+            }
+            .into(),
+            account: Some(account.into()),
+            label: label.map(str::to_owned),
+            expected_revision: Some(expected),
+            request_id: Some(id.into()),
+            ..Default::default()
+        }
+    }
+
+    /// Labels follow the plan-price rules, show on both snapshots and reach no
+    /// ranking or agent-facing text.
+    #[test]
+    fn label_writes_are_audited_published_and_hidden_from_agents() {
+        let (_root, engine) = priority_engine("[1000]");
+        // Adopt the writer configuration before the baseline reads.
+        engine.reload().unwrap();
+        let write = |account: &str, label: Option<&str>, expected, id| {
+            label_change(&label_request(account, label, expected, id))
+                .and_then(|change| engine.setting_change_at(change, Some(OWNER), PACE_NOW))
+        };
+        let reads = || {
+            [
+                engine.snapshot_at(&[], None, PACE_NOW).unwrap(),
+                engine.pace_snapshot_at(&[], None, PACE_NOW).unwrap(),
+            ]
+        };
+        let labels = |read: &Value| -> BTreeMap<String, Value> {
+            read["accounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|account| {
+                    let name = account["account"].as_str().unwrap().to_owned();
+                    (name, account.get("label").unwrap().clone())
+                })
+                .collect()
+        };
+        for read in reads() {
+            assert!(labels(&read).values().all(Value::is_null));
+        }
+        let agent_reads = || {
+            [
+                engine.capacity_at(None, PACE_NOW).unwrap(),
+                engine.pace_capacity_at(None, PACE_NOW).unwrap(),
+            ]
+        };
+        let before = agent_reads();
+
+        for bad in ["  ", "a\u{202e}b", "a\nb", &"a".repeat(65)] {
+            assert_eq!(
+                write("claude-acct", Some(bad), 0, ID1),
+                Err("invalid_request")
+            );
+        }
+        assert_eq!(write("nope", Some("Mine"), 0, ID1), Err("unknown_account"));
+        let first = write("claude-acct", Some(" Private Name "), 0, ID1).unwrap();
+        let stored = json!({"account":"claude-acct","label":"Private Name","set_at":PACE_NOW,
+            "set_by_uid":OWNER,"revision":1});
+        assert_eq!(first["status"], "applied");
+        assert_eq!(first["label"], stored);
+        assert_eq!(first["label_revision"], 1);
+        assert_eq!(
+            write("claude-acct", Some("Private Name"), 0, ID1).unwrap()["replayed"],
+            true
+        );
+        assert_eq!(
+            write("claude-acct", Some("Other"), 0, ID1),
+            Err("request_conflict")
+        );
+        let stale = write("claude-acct", Some("Other"), 0, ID2).unwrap();
+        assert_eq!(stale["status"], "conflict");
+        assert_eq!(stale["label"], stored);
+
+        let list = engine.label_list(Some(OWNER)).unwrap();
+        assert_eq!(list["label_revision"], 1);
+        assert_eq!(list["can_write"], true);
+        assert!(list["evaluated_at"].is_f64());
+        assert_eq!(list["labels"], json!([stored]));
+        assert_eq!(
+            list["accounts"][0],
+            json!({"account":"claude-acct","label":stored})
+        );
+        for read in reads() {
+            let labels = labels(&read);
+            assert_eq!(labels["claude-acct"], "Private Name");
+            assert_eq!(labels["oc-acct"], Value::Null);
+        }
+        assert_eq!(agent_reads(), before);
+        let [capacity, pace] = agent_reads();
+        let limit = crate::capacity::HOOK_DEFAULT_CHARS;
+        for text in [
+            crate::capacity::hook_block(capacity, limit).unwrap().text,
+            crate::pace_view::hook_block(pace, limit)
+                .unwrap()
+                .unwrap()
+                .text,
+        ] {
+            assert!(!text.contains("Private Name"));
+        }
+
+        let cleared = write("claude-acct", None, 1, ID2).unwrap();
+        assert_eq!(cleared["previous"], stored);
+        assert_eq!(cleared["label"], Value::Null);
+        let audit = engine.setting_audit::<label::SetLabel>(None, None).unwrap();
+        assert_eq!(audit["label_revision"], 2);
+        assert_eq!(audit["entries"][0]["action"], "clear");
+        assert_eq!(audit["entries"][0]["old"], stored);
+        assert_eq!(audit["entries"][1]["new"], stored);
+        // Plan and priority revisions are their own.
+        assert_eq!(engine.plan_list(Some(OWNER)).unwrap()["plan_revision"], 0);
+        assert_eq!(
+            engine.priority_list_at(Some(OWNER), PACE_NOW).unwrap()["priority_revision"],
             0
         );
     }
@@ -3721,16 +4208,25 @@ fn priority_change(request: &crate::ipc::Request) -> Result<priority::Change, &'
         )?),
         _ => None,
     };
+    let set = match set {
+        Some(set) if request.model.is_some() => Some(priority::model_rule(set)?),
+        set => set,
+    };
     Ok(priority::Change {
         provider: provider.clone(),
+        model: request.model.clone(),
         set,
         expected_revision,
         request_id: request_id.clone(),
     })
 }
 
-/// Builds a validated plan write from a `plan_set` or `plan_clear` request.
-fn plan_change(request: &crate::ipc::Request) -> Result<plan::Change, &'static str> {
+/// Builds a validated account setting write. Methods ending in `_set` take their
+/// value from `set`; the others clear.
+fn setting_change<S: AccountSetting>(
+    request: &crate::ipc::Request,
+    set: impl FnOnce(&crate::ipc::Request) -> Result<S, &'static str>,
+) -> Result<setting::Change<S>, &'static str> {
     let (Some(account), Some(request_id), Some(expected_revision)) = (
         request.account.as_deref(),
         request.request_id.as_deref(),
@@ -3741,19 +4237,38 @@ fn plan_change(request: &crate::ipc::Request) -> Result<plan::Change, &'static s
     if !redeem::valid_request_id(request_id) {
         return Err("invalid_request");
     }
-    let set = match request.method.as_str() {
-        "plan_set" => Some(plan::set_plan(
-            request.price_usd.ok_or("invalid_request")?,
-            request.period.as_deref(),
-            request.note.as_deref(),
-        )?),
-        _ => None,
-    };
-    Ok(plan::Change {
+    let set = request
+        .method
+        .ends_with("_set")
+        .then(|| set(request))
+        .transpose()?;
+    Ok(setting::Change {
         account: account.to_owned(),
         set,
         expected_revision,
         request_id: request_id.to_owned(),
+    })
+}
+
+/// Builds a validated plan write from a `plan_set` or `plan_clear` request.
+fn plan_change(
+    request: &crate::ipc::Request,
+) -> Result<setting::Change<plan::SetPlan>, &'static str> {
+    setting_change(request, |request| {
+        plan::set_plan(
+            request.price_usd.ok_or("invalid_request")?,
+            request.period.as_deref(),
+            request.note.as_deref(),
+        )
+    })
+}
+
+/// Builds a validated label write from a `label_set` or `label_clear` request.
+fn label_change(
+    request: &crate::ipc::Request,
+) -> Result<setting::Change<label::SetLabel>, &'static str> {
+    setting_change(request, |request| {
+        label::set_label(request.label.as_deref().ok_or("invalid_request")?)
     })
 }
 
@@ -3851,9 +4366,17 @@ pub(crate) async fn serve(
                     "priority_set" | "priority_clear" => priority_change(&request)
                         .and_then(|change| api_engine.priority_change(change, request.peer_uid)),
                     "plan_list" => api_engine.plan_list(request.peer_uid),
-                    "plan_audit" => api_engine.plan_audit(request.limit, request.before),
+                    "plan_audit" => {
+                        api_engine.setting_audit::<plan::SetPlan>(request.limit, request.before)
+                    }
                     "plan_set" | "plan_clear" => plan_change(&request)
-                        .and_then(|change| api_engine.plan_change(change, request.peer_uid)),
+                        .and_then(|change| api_engine.setting_change(change, request.peer_uid)),
+                    "label_list" => api_engine.label_list(request.peer_uid),
+                    "label_audit" => {
+                        api_engine.setting_audit::<label::SetLabel>(request.limit, request.before)
+                    }
+                    "label_set" | "label_clear" => label_change(&request)
+                        .and_then(|change| api_engine.setting_change(change, request.peer_uid)),
                     _ => Err("unsupported_method"),
                 };
                 match result {
@@ -3988,6 +4511,8 @@ struct AccountView {
     /// `revision`): read as null when omitted.
     #[serde(skip_serializing_if = "Option::is_none")]
     plan: Option<Value>,
+    /// Owner display name, or null. Presentation only.
+    label: Option<String>,
     /// Non-secret subscription identity (`title`, `email`, `organization`, `plan`,
     /// `source`; each optional): omitted when nothing is known.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4683,12 +5208,14 @@ fn account_view_with_plan(
         advice_key,
         observe_only,
         plan: plan.map(plan::Plan::exposed),
+        label: None,
         identity: identity.clone(),
         probe_failures: probe_failures.clone(),
         pace: PaceAccountView {
             account: account.as_str().to_owned(),
             observe_only,
             plan: plan.map(plan::Plan::exposed),
+            label: None,
             identity,
             probe_failures,
             windows: pace_windows,
@@ -4868,7 +5395,12 @@ impl Engine {
             .collect();
         let store = self.store.lock().map_err(|_| "internal_error")?;
         let (priority_revision, rules) = store.priority_rules().map_err(|_| "storage_error")?;
-        let (_, plans) = store.plans().map_err(|_| "storage_error")?;
+        let (_, plans) = store
+            .settings::<plan::SetPlan>()
+            .map_err(|_| "storage_error")?;
+        let (_, labels) = store
+            .settings::<label::SetLabel>()
+            .map_err(|_| "storage_error")?;
         let mut views = Vec::with_capacity(requested.len());
         let mut revision = None;
         let mut model_count = 0usize;
@@ -4883,7 +5415,7 @@ impl Engine {
                 return Err("internal_error");
             }
             revision = Some(history.revision);
-            let view = account_view_with_plan(
+            let mut view = account_view_with_plan(
                 account,
                 history,
                 &settings.config,
@@ -4891,6 +5423,11 @@ impl Engine {
                 model_filter,
                 plans.iter().find(|plan| plan.account == account.as_str()),
             )?;
+            view.label = labels
+                .iter()
+                .find(|label| label.account == account.as_str())
+                .map(|label| label.label.clone());
+            view.pace.label = view.label.clone();
             model_count = model_count.saturating_add(view.models.len());
             let windows = view.windows.len().saturating_add(view.latches.len());
             window_count = window_count.saturating_add(windows);
@@ -4979,16 +5516,61 @@ fn agent_coverage<'a>(coverage: &'a str, unobserved: &[Value], hidden: &BTreeSet
     }
 }
 
+/// The owner rule of one binding at `at`.
+///
+/// An active model exclusion decides its model with its own expiry; when the
+/// provider is excluded as well, the binding stays excluded until the later of
+/// the two ends. Otherwise the provider rule applies.
+fn binding_rule(
+    rules: &[priority::Rule],
+    provider: &str,
+    model: &str,
+    at: f64,
+) -> Option<pace::PriorityRule> {
+    let find = |model: Option<&str>| {
+        rules
+            .iter()
+            .find(|rule| rule.provider == provider && rule.model.as_deref() == model)
+            .and_then(|rule| rule.effective(at))
+    };
+    let whole = find(None);
+    let Some(mut single) = find(Some(model)) else {
+        return whole;
+    };
+    if let Some(whole) = whole
+        && whole.excluded
+    {
+        // A missing end never expires, so it is the later one.
+        single.expires_at = whole
+            .expires_at
+            .zip(single.expires_at)
+            .map(|(left, right)| left.max(right));
+    }
+    Some(single)
+}
+
+/// Configured model ids of a provider in declaration order, observe-only sources left out.
+fn configured_models<'a>(config: &'a QuotaConfig, provider: &str) -> Vec<&'a str> {
+    let mut models: Vec<&str> = Vec::new();
+    for source in &config.sources {
+        if source.provider != provider || source.observe_only {
+            continue;
+        }
+        for model in &source.models {
+            if !models.contains(&model.id.as_str()) {
+                models.push(&model.id);
+            }
+        }
+    }
+    models
+}
+
 impl Collected {
     /// Applies the owner rules active at `at` to every binding decision.
     fn apply_priority(&mut self, at: f64) {
         for view in &mut self.views {
             for binding in &mut view.pace.bindings {
-                let rule = self
-                    .rules
-                    .iter()
-                    .find(|rule| rule.provider == binding.provider)
-                    .and_then(|rule| rule.effective(at));
+                let rule = binding_rule(&self.rules, &binding.provider, &binding.model, at);
                 pace::apply_priority(&mut binding.decision, rule.as_ref());
             }
         }

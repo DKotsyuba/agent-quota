@@ -11,6 +11,7 @@ mod display;
 mod forecast;
 mod hook;
 mod ipc;
+mod label;
 mod pace;
 mod pace_view;
 mod plan;
@@ -21,6 +22,7 @@ mod redeem;
 mod refresh;
 mod response;
 mod service;
+mod setting;
 mod store;
 mod tools;
 use agent_mcp_presentation::Renderer;
@@ -170,6 +172,11 @@ enum Commands {
         #[command(subcommand)]
         command: PlanCommand,
     },
+    /// Read or change owner subscription display names (`label_*` methods).
+    Label {
+        #[command(subcommand)]
+        command: LabelCommand,
+    },
     /// Launcher step, as the service user: take the account's pending redemption.
     RedeemClaim {
         #[arg(long)]
@@ -289,7 +296,7 @@ enum PriorityCommand {
         #[arg(long)]
         server_uid: Option<u32>,
     },
-    /// Set a provider factor (0.5–3.0) or exclude the provider.
+    /// Set a provider factor (0.5–3.0), or exclude the provider or one of its models.
     Set {
         #[arg(long)]
         socket: Option<PathBuf>,
@@ -297,6 +304,10 @@ enum PriorityCommand {
         server_uid: Option<u32>,
         #[arg(long)]
         provider: String,
+        /// Exclude only this model, named as in the pace reads; needs `--excluded`
+        /// and `--expiry day` or `forever`.
+        #[arg(long)]
+        model: Option<String>,
         /// Factor applied to the provider's pace scores.
         #[arg(
             long,
@@ -319,7 +330,7 @@ enum PriorityCommand {
         #[arg(long)]
         request_id: Option<String>,
     },
-    /// Remove a provider's rule.
+    /// Remove a provider's rule, or with `--model` that model's rule.
     Clear {
         #[arg(long)]
         socket: Option<PathBuf>,
@@ -327,6 +338,8 @@ enum PriorityCommand {
         server_uid: Option<u32>,
         #[arg(long)]
         provider: String,
+        #[arg(long)]
+        model: Option<String>,
         #[arg(long)]
         expected_revision: Option<u64>,
         #[arg(long)]
@@ -380,6 +393,62 @@ enum PlanCommand {
         request_id: Option<String>,
     },
     /// Remove an account's plan price.
+    Clear {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        server_uid: Option<u32>,
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        expected_revision: Option<u64>,
+        #[arg(long)]
+        request_id: Option<String>,
+    },
+    /// Print one audit page, newest first.
+    Audit {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        server_uid: Option<u32>,
+        /// Page size, 1–200 (default 50).
+        #[arg(long)]
+        limit: Option<u32>,
+        /// Return entries older than this audit id (`next_before` of the previous page).
+        #[arg(long)]
+        before: Option<i64>,
+    },
+}
+
+/// Owner display name subcommands; writes need a UID in `[priority] writer_uids`.
+#[derive(Subcommand)]
+enum LabelCommand {
+    /// Print the label revision, configured accounts with their labels and every stored label.
+    List {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        server_uid: Option<u32>,
+    },
+    /// Set an account's display name.
+    Set {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        server_uid: Option<u32>,
+        #[arg(long)]
+        account: String,
+        /// Display name, 1–64 bytes.
+        #[arg(long)]
+        label: String,
+        /// Compare-and-set revision; the current one is read first when omitted.
+        #[arg(long)]
+        expected_revision: Option<u64>,
+        /// Version-4 UUID identifying this change; generated when omitted.
+        #[arg(long)]
+        request_id: Option<String>,
+    },
+    /// Remove an account's display name.
     Clear {
         #[arg(long)]
         socket: Option<PathBuf>,
@@ -1033,242 +1102,281 @@ async fn redeem_client(
     }
 }
 
-/// Runs one priority subcommand and prints the service result as JSON.
+/// One owner settings command as sent: a read, or a write with its optional
+/// expected revision and request id.
+type OwnerCall = Result<(ipc::Request, Option<u64>, Option<String>), ipc::Request>;
+
+/// Builds a protocol-v1 request that only names its method.
+fn owner_request(method: &str) -> ipc::Request {
+    ipc::Request {
+        version: 1,
+        method: method.into(),
+        ..Default::default()
+    }
+}
+
+/// Runs one priority, plan or label call of `area` and prints the service result
+/// as JSON.
 ///
 /// Exit status: 0 for a read or an applied write, 2 for a revision conflict,
-/// 1 for an error. A lost write reply is resolved by resending the same request
-/// id, which returns the original result.
-async fn priority_client(command: PriorityCommand) -> ExitCode {
-    let (socket, server_uid) = match &command {
-        PriorityCommand::List { socket, server_uid }
-        | PriorityCommand::Set {
-            socket, server_uid, ..
-        }
-        | PriorityCommand::Clear {
-            socket, server_uid, ..
-        }
-        | PriorityCommand::Audit {
-            socket, server_uid, ..
-        } => (socket.clone(), *server_uid),
-    };
+/// 1 for an error. An omitted expected revision is read from `{area}_list` and
+/// an omitted request id is generated. A lost write reply is resolved by
+/// resending the same request id, which returns the original result.
+async fn owner_client(
+    area: &str,
+    socket: Option<PathBuf>,
+    server_uid: Option<u32>,
+    call: OwnerCall,
+) -> ExitCode {
     let path = match socket_path(socket) {
         Ok(path) => path,
         Err(code) => {
-            eprintln!("quota priority: {code}");
+            eprintln!("quota {area}: {code}");
             return ExitCode::FAILURE;
         }
     };
     let uid = server_uid.unwrap_or_else(ipc::owner_uid);
-    let request = |method: &str| ipc::Request {
-        version: 1,
-        method: method.into(),
-        ..Default::default()
-    };
     let current_revision = || async {
-        redeem_call(&path, uid, request("priority_list"))
+        redeem_call(&path, uid, owner_request(&format!("{area}_list")))
             .await
             .and_then(|value| {
-                value["priority_revision"]
+                value[format!("{area}_revision")]
                     .as_u64()
                     .ok_or_else(|| "invalid_response".to_owned())
             })
     };
-    let write = match command {
-        PriorityCommand::List { .. } => Err(request("priority_list")),
-        PriorityCommand::Audit { limit, before, .. } => Err(ipc::Request {
+    let result = match call {
+        Err(read) => redeem_call(&path, uid, read).await,
+        Ok((mut change, expected, request_id)) => {
+            let prepared = async {
+                let expected = match expected {
+                    Some(revision) => revision,
+                    None => current_revision().await?,
+                };
+                let id = request_id.map_or_else(redeem::new_request_id, Ok)?;
+                Ok::<_, String>((expected, id))
+            };
+            match prepared.await {
+                Err(code) => Err(code),
+                Ok((expected, id)) => {
+                    change.expected_revision = Some(expected);
+                    change.request_id = Some(id.clone());
+                    match redeem_call(&path, uid, change.clone()).await {
+                        Err(code) if code == "outcome_unknown" => {
+                            redeem_call(&path, uid, change).await
+                        }
+                        other => other,
+                    }
+                    .map_err(|code| format!("{code} (request_id {id})"))
+                }
+            }
+        }
+    };
+    match result {
+        Ok(value) => {
+            let conflict = value["status"] == "conflict";
+            let printed = print_json(&value);
+            if conflict { ExitCode::from(2) } else { printed }
+        }
+        Err(code) => {
+            eprintln!("quota {area}: {code}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Runs one priority subcommand; see [`owner_client`] for exit statuses.
+async fn priority_client(command: PriorityCommand) -> ExitCode {
+    let (socket, server_uid, call): (_, _, OwnerCall) = match command {
+        PriorityCommand::List { socket, server_uid } => {
+            (socket, server_uid, Err(owner_request("priority_list")))
+        }
+        PriorityCommand::Audit {
+            socket,
+            server_uid,
             limit,
             before,
-            ..request("priority_audit")
-        }),
+        } => (
+            socket,
+            server_uid,
+            Err(ipc::Request {
+                limit,
+                before,
+                ..owner_request("priority_audit")
+            }),
+        ),
         PriorityCommand::Set {
+            socket,
+            server_uid,
             provider,
+            model,
             multiplier,
             excluded,
             expiry,
             reason,
             expected_revision,
             request_id,
-            ..
-        } => Ok((
-            ipc::Request {
+        } => {
+            let change = ipc::Request {
                 provider: Some(provider),
+                model,
                 multiplier,
                 excluded: excluded.then_some(true),
                 expiry: Some(expiry),
                 reason,
-                ..request("priority_set")
-            },
-            expected_revision,
-            request_id,
-        )),
-        PriorityCommand::Clear {
-            provider,
-            expected_revision,
-            request_id,
-            ..
-        } => Ok((
-            ipc::Request {
-                provider: Some(provider),
-                ..request("priority_clear")
-            },
-            expected_revision,
-            request_id,
-        )),
-    };
-    let result = match write {
-        Err(read) => redeem_call(&path, uid, read).await,
-        Ok((mut change, expected, request_id)) => {
-            let prepared = async {
-                let expected = match expected {
-                    Some(revision) => revision,
-                    None => current_revision().await?,
-                };
-                let id = request_id.map_or_else(redeem::new_request_id, Ok)?;
-                Ok::<_, String>((expected, id))
+                ..owner_request("priority_set")
             };
-            match prepared.await {
-                Err(code) => Err(code),
-                Ok((expected, id)) => {
-                    change.expected_revision = Some(expected);
-                    change.request_id = Some(id.clone());
-                    match redeem_call(&path, uid, change.clone()).await {
-                        Err(code) if code == "outcome_unknown" => {
-                            redeem_call(&path, uid, change).await
-                        }
-                        other => other,
-                    }
-                    .map_err(|code| format!("{code} (request_id {id})"))
-                }
-            }
+            (
+                socket,
+                server_uid,
+                Ok((change, expected_revision, request_id)),
+            )
+        }
+        PriorityCommand::Clear {
+            socket,
+            server_uid,
+            provider,
+            model,
+            expected_revision,
+            request_id,
+        } => {
+            let change = ipc::Request {
+                provider: Some(provider),
+                model,
+                ..owner_request("priority_clear")
+            };
+            (
+                socket,
+                server_uid,
+                Ok((change, expected_revision, request_id)),
+            )
         }
     };
-    match result {
-        Ok(value) => {
-            let conflict = value["status"] == "conflict";
-            let printed = print_json(&value);
-            if conflict { ExitCode::from(2) } else { printed }
-        }
-        Err(code) => {
-            eprintln!("quota priority: {code}");
-            ExitCode::FAILURE
-        }
-    }
+    owner_client("priority", socket, server_uid, call).await
 }
 
-/// Runs one plan subcommand; same exit statuses as the priority subcommands.
+/// Runs one plan subcommand; see [`owner_client`] for exit statuses.
 async fn plan_client(command: PlanCommand) -> ExitCode {
-    let (socket, server_uid) = match &command {
-        PlanCommand::List { socket, server_uid }
-        | PlanCommand::Set {
-            socket, server_uid, ..
+    let (socket, server_uid, call): (_, _, OwnerCall) = match command {
+        PlanCommand::List { socket, server_uid } => {
+            (socket, server_uid, Err(owner_request("plan_list")))
         }
-        | PlanCommand::Clear {
-            socket, server_uid, ..
-        }
-        | PlanCommand::Audit {
-            socket, server_uid, ..
-        } => (socket.clone(), *server_uid),
-    };
-    let path = match socket_path(socket) {
-        Ok(path) => path,
-        Err(code) => {
-            eprintln!("quota plan: {code}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let uid = server_uid.unwrap_or_else(ipc::owner_uid);
-    let request = |method: &str| ipc::Request {
-        version: 1,
-        method: method.into(),
-        ..Default::default()
-    };
-    let current_revision = || async {
-        redeem_call(&path, uid, request("plan_list"))
-            .await
-            .and_then(|value| {
-                value["plan_revision"]
-                    .as_u64()
-                    .ok_or_else(|| "invalid_response".to_owned())
-            })
-    };
-    let write = match command {
-        PlanCommand::List { .. } => Err(request("plan_list")),
-        PlanCommand::Audit { limit, before, .. } => Err(ipc::Request {
+        PlanCommand::Audit {
+            socket,
+            server_uid,
             limit,
             before,
-            ..request("plan_audit")
-        }),
+        } => (
+            socket,
+            server_uid,
+            Err(ipc::Request {
+                limit,
+                before,
+                ..owner_request("plan_audit")
+            }),
+        ),
         PlanCommand::Set {
+            socket,
+            server_uid,
             account,
             price_usd,
             period,
             note,
             expected_revision,
             request_id,
-            ..
-        } => Ok((
-            ipc::Request {
+        } => {
+            let change = ipc::Request {
                 account: Some(account),
                 price_usd: Some(price_usd),
                 period: Some(period),
                 note,
-                ..request("plan_set")
-            },
-            expected_revision,
-            request_id,
-        )),
+                ..owner_request("plan_set")
+            };
+            (
+                socket,
+                server_uid,
+                Ok((change, expected_revision, request_id)),
+            )
+        }
         PlanCommand::Clear {
+            socket,
+            server_uid,
             account,
             expected_revision,
             request_id,
-            ..
-        } => Ok((
-            ipc::Request {
+        } => {
+            let change = ipc::Request {
                 account: Some(account),
-                ..request("plan_clear")
-            },
+                ..owner_request("plan_clear")
+            };
+            (
+                socket,
+                server_uid,
+                Ok((change, expected_revision, request_id)),
+            )
+        }
+    };
+    owner_client("plan", socket, server_uid, call).await
+}
+
+/// Runs one label subcommand; see [`owner_client`] for exit statuses.
+async fn label_client(command: LabelCommand) -> ExitCode {
+    let (socket, server_uid, call): (_, _, OwnerCall) = match command {
+        LabelCommand::List { socket, server_uid } => {
+            (socket, server_uid, Err(owner_request("label_list")))
+        }
+        LabelCommand::Audit {
+            socket,
+            server_uid,
+            limit,
+            before,
+        } => (
+            socket,
+            server_uid,
+            Err(ipc::Request {
+                limit,
+                before,
+                ..owner_request("label_audit")
+            }),
+        ),
+        LabelCommand::Set {
+            socket,
+            server_uid,
+            account,
+            label,
             expected_revision,
             request_id,
-        )),
-    };
-    let result = match write {
-        Err(read) => redeem_call(&path, uid, read).await,
-        Ok((mut change, expected, request_id)) => {
-            let prepared = async {
-                let expected = match expected {
-                    Some(revision) => revision,
-                    None => current_revision().await?,
-                };
-                let id = request_id.map_or_else(redeem::new_request_id, Ok)?;
-                Ok::<_, String>((expected, id))
+        } => {
+            let change = ipc::Request {
+                account: Some(account),
+                label: Some(label),
+                ..owner_request("label_set")
             };
-            match prepared.await {
-                Err(code) => Err(code),
-                Ok((expected, id)) => {
-                    change.expected_revision = Some(expected);
-                    change.request_id = Some(id.clone());
-                    match redeem_call(&path, uid, change.clone()).await {
-                        Err(code) if code == "outcome_unknown" => {
-                            redeem_call(&path, uid, change).await
-                        }
-                        other => other,
-                    }
-                    .map_err(|code| format!("{code} (request_id {id})"))
-                }
-            }
+            (
+                socket,
+                server_uid,
+                Ok((change, expected_revision, request_id)),
+            )
+        }
+        LabelCommand::Clear {
+            socket,
+            server_uid,
+            account,
+            expected_revision,
+            request_id,
+        } => {
+            let change = ipc::Request {
+                account: Some(account),
+                ..owner_request("label_clear")
+            };
+            (
+                socket,
+                server_uid,
+                Ok((change, expected_revision, request_id)),
+            )
         }
     };
-    match result {
-        Ok(value) => {
-            let conflict = value["status"] == "conflict";
-            let printed = print_json(&value);
-            if conflict { ExitCode::from(2) } else { printed }
-        }
-        Err(code) => {
-            eprintln!("quota plan: {code}");
-            ExitCode::FAILURE
-        }
-    }
+    owner_client("label", socket, server_uid, call).await
 }
 
 /// Writes one compact nonsecret launcher message to stdout.
@@ -1606,6 +1714,7 @@ async fn main() -> ExitCode {
         } => redeem_client(socket, server_uid, account, credit, request_id, wait).await,
         Commands::Priority { command } => priority_client(command).await,
         Commands::Plan { command } => plan_client(command).await,
+        Commands::Label { command } => label_client(command).await,
         Commands::RedeemClaim { socket, account } => redeem_claim(socket, account).await,
         Commands::RedeemExecute {
             home,

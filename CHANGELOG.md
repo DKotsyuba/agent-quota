@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+## 0.5.10
+
+### Added
+
+- Model rules: `priority_set` and `priority_clear` accept an optional `model`
+  (CLI `--model`) to exclude a single model for a day or forever. `priority_list`
+  gains `model_rules` and each provider's `models`; a model that is not
+  configured answers `unknown_model`.
+- Display names: `label_list`, `label_set`, `label_clear` and `label_audit`
+  (CLI `agent-quota label`). Each account of `snapshot` and `pace_snapshot` gains
+  `label`, a string or null.
+
+### Changed
+
+- The database is migrated on open: new tables for model rules and labels and a
+  nullable `model` column in the priority audit. The schema version is unchanged;
+  an older binary ignores model rules and labels, so model exclusions stop
+  applying after a downgrade.
 - `cargo xtask standard check` now runs `xtask/check-bridge-only.sh`, which
   refuses tracked code that writes text into an agent session without Agent
   Bridge.

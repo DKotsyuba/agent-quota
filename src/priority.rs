@@ -1,5 +1,6 @@
 //! Owner priority rules per provider: a factor in 0.5–3.0 or an exclusion, with
-//! an expiry, applied to pace decisions at evaluation time.
+//! an expiry, applied to pace decisions at evaluation time. A rule may instead
+//! name one model of the provider; it can only exclude that model.
 //!
 //! Rules are stored with their concrete expiry timestamp; an expired rule stops
 //! applying without any background job and is reported as `expired`. Every
@@ -46,10 +47,13 @@ impl Expiry {
     }
 }
 
-/// One stored provider rule as committed.
+/// One stored provider or model rule as committed.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Rule {
     pub provider: String,
+    /// Model id the rule is limited to; absent for a provider rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     /// Factor, or null for an exclusion.
     pub multiplier: Option<f64>,
     pub excluded: bool,
@@ -92,7 +96,9 @@ impl Rule {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Change {
     pub provider: String,
-    /// `None` clears the provider's rule.
+    /// `None` addresses the provider rule, otherwise that model's rule.
+    pub model: Option<String>,
+    /// `None` clears the addressed rule.
     pub set: Option<SetRule>,
     pub expected_revision: u64,
     pub request_id: String,
@@ -114,8 +120,11 @@ impl Change {
             json!({"multiplier":set.multiplier,"excluded":set.excluded,
                 "expiry":set.expiry,"reason":set.reason})
         });
-        json!({"provider":self.provider,"set":set,"expected_revision":self.expected_revision})
-            .to_string()
+        with_model(
+            json!({"provider":self.provider,"set":set,"expected_revision":self.expected_revision}),
+            self.model.as_deref(),
+        )
+        .to_string()
     }
 }
 
@@ -163,6 +172,24 @@ pub(crate) fn set_rule(
     }
 }
 
+/// Adds `model` to a value about a model rule; provider rules carry no such field.
+fn with_model(mut value: Value, model: Option<&str>) -> Value {
+    if let Some(model) = model {
+        value["model"] = json!(model);
+    }
+    value
+}
+
+/// Restricts a validated set to what a model rule may say: an exclusion for a
+/// `day` or `forever`.
+pub(crate) fn model_rule(set: SetRule) -> Result<SetRule, &'static str> {
+    if set.excluded && set.expiry != Expiry::UntilReset {
+        Ok(set)
+    } else {
+        Err("invalid_request")
+    }
+}
+
 /// Result of an applied write, stored verbatim for idempotent replay.
 pub(crate) fn applied(
     change: &Change,
@@ -171,16 +198,22 @@ pub(crate) fn applied(
     previous: Option<&Rule>,
     rule: Option<&Rule>,
 ) -> Value {
-    json!({"status":"applied","request_id":change.request_id,"provider":change.provider,
-        "priority_revision":revision,"audit_id":audit_id,"previous":previous,"rule":rule,
-        "replayed":false})
+    with_model(
+        json!({"status":"applied","request_id":change.request_id,"provider":change.provider,
+            "priority_revision":revision,"audit_id":audit_id,"previous":previous,"rule":rule,
+            "replayed":false}),
+        change.model.as_deref(),
+    )
 }
 
 /// Result of a write refused by a stale expected revision; nothing was stored.
 pub(crate) fn conflict(change: &Change, revision: u64, current: Option<&Rule>) -> Value {
-    json!({"status":"conflict","request_id":change.request_id,"provider":change.provider,
-        "expected_revision":change.expected_revision,"priority_revision":revision,
-        "rule":current,"replayed":false})
+    with_model(
+        json!({"status":"conflict","request_id":change.request_id,"provider":change.provider,
+            "expected_revision":change.expected_revision,"priority_revision":revision,
+            "rule":current,"replayed":false}),
+        change.model.as_deref(),
+    )
 }
 
 /// One append-only audit entry.
@@ -195,6 +228,9 @@ pub(crate) struct AuditEntry {
     /// `set` or `clear`.
     pub action: String,
     pub provider: String,
+    /// Model of a model-rule change; absent for a provider rule.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub old: Option<Rule>,
     pub new: Option<Rule>,
 }

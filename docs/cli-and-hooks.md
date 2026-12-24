@@ -50,7 +50,7 @@ agent-quota capacity [--socket PATH] [--server-uid UID] [--model model-example]
 agent-quota capacity --pace [--socket PATH] [--server-uid UID] [--model model-example]
 ```
 
-### Owner priority and plan prices
+### Owner priority, plan prices and display names
 
 Writes require the calling UID to be listed in `[priority] writer_uids` (see [configuration](configuration.md#owner-priority) and [API](api.md#owner-priority)). Both command groups print JSON and exit `0` on read or applied write, `2` on compare-and-set revision conflict, and `1` on error (printing the `request_id` to stderr). Without `--expected-revision`, the CLI reads the current revision first.
 
@@ -62,8 +62,11 @@ agent-quota priority set   [--socket PATH] [--server-uid UID] \
   [--expected-revision N] [--request-id UUID]
 agent-quota priority set   [--socket PATH] [--server-uid UID] \
   --provider claude --excluded --expiry day
+# One model only: an exclusion for a day or forever
+agent-quota priority set   [--socket PATH] [--server-uid UID] \
+  --provider claude --model opus --excluded --expiry forever
 agent-quota priority clear [--socket PATH] [--server-uid UID] \
-  --provider glm [--expected-revision N] [--request-id UUID]
+  --provider glm [--model ID] [--expected-revision N] [--request-id UUID]
 agent-quota priority audit [--socket PATH] [--server-uid UID] [--limit 50] [--before ID]
 
 # Informational subscription plan prices (USD, 0 < price <= 10000, up to 2 decimals)
@@ -74,6 +77,14 @@ agent-quota plan set   [--socket PATH] [--server-uid UID] \
 agent-quota plan clear [--socket PATH] [--server-uid UID] \
   --account claude-acct [--expected-revision N] [--request-id UUID]
 agent-quota plan audit [--socket PATH] [--server-uid UID] [--limit 50] [--before ID]
+
+# Display names (presentation only; 1-64 bytes)
+agent-quota label list  [--socket PATH] [--server-uid UID]
+agent-quota label set   [--socket PATH] [--server-uid UID] \
+  --account glm-1 --label "My GLM" [--expected-revision N] [--request-id UUID]
+agent-quota label clear [--socket PATH] [--server-uid UID] \
+  --account glm-1 [--expected-revision N] [--request-id UUID]
+agent-quota label audit [--socket PATH] [--server-uid UID] [--limit 50] [--before ID]
 ```
 
 ### Reset-credit redemption

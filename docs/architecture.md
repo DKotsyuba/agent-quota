@@ -6,7 +6,7 @@ frontend use the read methods of a versioned Unix socket API; a read never start
 collector or a model. The database holds account-bound physical windows,
 per-window model membership, history, durable exhaustion latches, pace
 hysteresis anchors, non-secret account identity, latest probe failures, owner
-priority rules, informational plan prices, and the latest banked reset and paid
+priority rules, informational plan prices and display names, and the latest banked reset and paid
 credit balance observations per account.
 
 Configured external collectors receive a private version-1 JSON context on
