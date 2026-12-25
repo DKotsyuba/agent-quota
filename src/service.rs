@@ -1012,6 +1012,7 @@ impl Engine {
     clippy::unwrap_used,
     reason = "Explicit synthetic regression assertions"
 )]
+#[allow(clippy::items_after_test_module, reason = "existing file layout")]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
