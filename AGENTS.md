@@ -62,7 +62,7 @@ cargo nextest run --frozen -p agent-quota --all-features -E 'test(/^protocol::/)
 
 ## Invariants and rules
 
-- **Toolchain and lints**: Rust 2024, resolver 3, pinned toolchain (`rust-toolchain.toml` = `1.98.1`, matching `workspace.package.rust-version`), committed `Cargo.lock`, `publish = false`, shared workspace lints (`unsafe_op_in_unsafe_fn`, `undocumented_unsafe_blocks`, `dbg_macro`, `unwrap_used`, `expect_used`, `print_stdout`, `todo`, `unimplemented` denied; `missing_docs` warned).
+- **Toolchain and lints**: Rust 2024, resolver 3, pinned toolchain (`rust-toolchain.toml` = `1.101.0`, matching `workspace.package.rust-version`), committed `Cargo.lock`, `publish = false`, shared workspace lints (`unsafe_op_in_unsafe_fn`, `undocumented_unsafe_blocks`, `dbg_macro`, `unwrap_used`, `expect_used`, `print_stdout`, `todo`, `unimplemented` denied; `missing_docs` warned).
 - **Rust-only automation**: no Python, Node, or Ruby scripting dependencies in `src/`, `xtask/`, or `crates/`. No daemon or database without a product requirement.
 - **MCP presentation**: normal MCP text uses strict embedded MiniJinja over small typed views; never dump raw JSON. Preserve execution outcome, exact identifiers, pagination, and recovery even when rendering fails. `mcp` stdout is protocol-only.
 - **Tool readiness**: definitions live in `src/tools/mod.rs`; `schemas/tools.json` is an exported snapshot updated explicitly via `cargo xtask contract update`. Generated stubs stay unimplemented (`IMPLEMENTED = false`) and release-blocking until behavior and tests are reviewed. Changes to embedded templates or assets require the same checks as code.

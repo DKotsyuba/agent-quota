@@ -21,7 +21,7 @@ Agent Quota distinguishes **qualified** targets (tested in CI and qualified on a
 
 - **Bundled collectors** (`scripts/collectors/`): require `bash` and `jq`; the HTTP collectors (`claude.sh`, `glm.sh`, `opencode-go.sh`, `claude-redeem.sh`, `glm-redeem.sh`) also require `curl`. The Codex collector and redemption script require the configured Codex CLI executable.
 - **Bootstrap installer** (`install.sh`): requires `bash`, `awk`, `sha256sum` or `shasum`, and either authenticated `gh` or `curl` (HTTPS only).
-- **Building from source**: requires the pinned Rust toolchain (`1.98.1`, defined in `rust-toolchain.toml` and `Cargo.toml`). Running `cargo xtask check` also requires `cargo-nextest`.
+- **Building from source**: requires the pinned Rust toolchain (`1.101.0`, defined in `rust-toolchain.toml` and `Cargo.toml`). Running `cargo xtask check` also requires `cargo-nextest`.
 
 ## Installing release 0.5.4
 
@@ -70,7 +70,7 @@ agent-quota verify-assets --directory "$HOME/.agent-quota/assets"
 
 ### macOS notes
 
-No macOS release is published or qualified. On macOS arm64, you can compile from source with Rust `1.98.1` and run `serve`, CLI commands, hooks, and `mcp` under your own user account:
+No macOS release is published or qualified. On macOS arm64, you can compile from source with Rust `1.101.0` and run `serve`, CLI commands, hooks, and `mcp` under your own user account:
 
 - Use an absolute `0700` service home (avoid paths with symlinks in untrusted directories; note that macOS `/var` and `/tmp` symlink aliases are tolerated by Quota's local socket/ledger directory checks).
 - `native:claude-code` and `keychain:<service>:<account>` support reading the executing user's login Keychain (`~/Library/Keychains/login.keychain-db` via `/usr/bin/security`), but live Keychain collection is untested.
